@@ -1,11 +1,13 @@
-"""Read CLI usage without refreshing or modifying credentials."""
+"""Read CLI usage, renewing expired Codex credentials when needed."""
 import copy
 import json
 import math
 import os
 import shutil
 import ssl
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -21,6 +23,7 @@ _cache = {}
 _last_good = {}
 _cache_lock = threading.Lock()
 _agy_lock = threading.Lock()
+_codex_lock = threading.Lock()
 _agy_last_attempt = {}
 AGY_RETRY_INTERVAL = 120
 CACHE_SECONDS = 60
@@ -100,10 +103,67 @@ def collect_claude_usage(home=None, folder=None, **kwargs):
                   'https://api.anthropic.com/api/oauth/usage', {'anthropic-beta': 'oauth-2025-04-20'}, windows)
 
 
+def _refresh_codex_auth(directory, rejected_token):
+    """Rotate Codex tokens without replacing credentials changed by the CLI."""
+    path = (directory / 'auth.json').resolve()
+    temporary = None
+    try:
+        original = path.read_bytes()
+        data = json.loads(original)
+        tokens = data.get('tokens') or {}
+        if tokens.get('access_token') != rejected_token:
+            return True
+        if not rejected_token or not tokens.get('refresh_token') or not tokens.get('account_id'):
+            return False
+        metadata = path.stat()
+        if metadata.st_nlink != 1 or not metadata.st_mode & stat.S_IWUSR:
+            return False
+        request = Request('https://auth.openai.com/oauth/token', data=json.dumps({
+            'client_id': 'app_EMoamEEZ73f0CkXaXp7hrann',
+            'grant_type': 'refresh_token',
+            'refresh_token': tokens['refresh_token'],
+        }).encode(), headers={'Content-Type': 'application/json', 'User-Agent': 'codex-cli'})
+        try:
+            with urlopen(request, timeout=API_TIMEOUT_SECONDS, context=_ssl_context) as response:
+                renewed = json.load(response)
+        except HTTPError:
+            # Another CLI may have rotated the same refresh token while this request was in flight.
+            if path.read_bytes() != original:
+                return True
+            raise
+        if not isinstance(renewed, dict) or not isinstance(renewed.get('access_token'), str) or not renewed['access_token']:
+            raise ValueError('Invalid OAuth response')
+        for key in ('access_token', 'refresh_token', 'id_token'):
+            if key in renewed:
+                if not isinstance(renewed[key], str) or not renewed[key]:
+                    raise ValueError('Invalid OAuth response')
+                tokens[key] = renewed[key]
+        # Native Codex uses last_refresh and the JWT expiry, not this optional millisecond field.
+        tokens.pop('expiresAt', None)
+        data['last_refresh'] = _utc()
+        descriptor, temporary = tempfile.mkstemp(prefix='.auth-', suffix='.tmp', dir=path.parent)
+        with os.fdopen(descriptor, 'wb') as output:
+            os.chmod(temporary, stat.S_IMODE(metadata.st_mode))
+            output.write((json.dumps(data, indent=2) + '\n').encode())
+            output.flush()
+            os.fsync(output.fileno())
+        if path.read_bytes() != original:
+            return True
+        os.replace(temporary, path)
+        return True
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+
+
 def collect_codex_usage(home=None, folder=None, **kwargs):
+    rejected_token = None
+
     def credentials(data):
+        nonlocal rejected_token
         tokens = data.get('tokens', {})
         account_id = tokens.get('account_id')
+        rejected_token = tokens.get('access_token')
         return tokens.get('access_token') if account_id else None, {'ChatGPT-Account-Id': account_id or ''}, tokens.get('expiresAt'), None
 
     def windows(data, plan):
@@ -118,8 +178,23 @@ def collect_codex_usage(home=None, folder=None, **kwargs):
             result.append(_window(key, label, window['used_percent'], window.get('reset_at')))
         return data.get('plan_type'), result
 
-    return _fetch('codex', 'Codex', _dir(home, folder, '.codex'), 'auth.json', credentials,
-                  'https://chatgpt.com/backend-api/wham/usage', {'User-Agent': 'codex-cli'}, windows)
+    directory = _dir(home, folder, '.codex')
+    with _codex_lock:
+        result = _fetch('codex', 'Codex', directory, 'auth.json', credentials,
+                        'https://chatgpt.com/backend-api/wham/usage', {'User-Agent': 'codex-cli'}, windows)
+        if result['status'] != 'login_required' or not rejected_token:
+            return result
+        try:
+            if not _refresh_codex_auth(directory, rejected_token):
+                return result
+        except HTTPError as error:
+            if error.code in (400, 401, 403):
+                return result
+            return _result('codex', 'Codex', 'error', '사용량 조회 실패')
+        except Exception:
+            return _result('codex', 'Codex', 'error', '사용량 조회 실패')
+        return _fetch('codex', 'Codex', directory, 'auth.json', credentials,
+                      'https://chatgpt.com/backend-api/wham/usage', {'User-Agent': 'codex-cli'}, windows)
 
 
 def _find_agy():

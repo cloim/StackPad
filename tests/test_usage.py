@@ -268,15 +268,15 @@ class UsageTests(unittest.TestCase):
                         {
                             'name': 'Gemini Models',
                             'buckets': [
-                                {'id': 'gemini-5h', 'remaining_fraction': 0.8, 'reset_time': '2026-11-20T00:00:00Z'},
-                                {'id': 'gemini-weekly', 'remaining_fraction': 0.5, 'reset_time': '2026-11-25T00:00:00Z'},
+                                {'id': 'gemini-5h', 'remaining_fraction': 0.8, 'reset_time': (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()},
+                                {'id': 'gemini-weekly', 'remaining_fraction': 0.5, 'reset_time': (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()},
                             ]
                         },
                         {
                             'name': 'Claude and GPT models',
                             'buckets': [
-                                {'id': '3p-5h', 'remaining_fraction': 1.0, 'reset_time': '2026-11-20T00:00:00Z'},
-                                {'id': '3p-weekly', 'remaining_fraction': 1.0, 'reset_time': '2026-11-25T00:00:00Z'},
+                                {'id': '3p-5h', 'remaining_fraction': 1.0, 'reset_time': (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()},
+                                {'id': '3p-weekly', 'remaining_fraction': 1.0, 'reset_time': (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()},
                             ]
                         }
                     ]
@@ -306,8 +306,8 @@ class UsageTests(unittest.TestCase):
                         {
                             'name': 'Gemini Models',
                             'buckets': [
-                                {'id': 'gemini-5h', 'remaining_fraction': 0.9, 'reset_time': '2026-11-20T00:00:00Z'},
-                                {'id': 'gemini-weekly', 'remaining_fraction': 0.7, 'reset_time': '2026-11-25T00:00:00Z'},
+                                {'id': 'gemini-5h', 'remaining_fraction': 0.9, 'reset_time': (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()},
+                                {'id': 'gemini-weekly', 'remaining_fraction': 0.7, 'reset_time': (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()},
                             ]
                         }
                     ]
