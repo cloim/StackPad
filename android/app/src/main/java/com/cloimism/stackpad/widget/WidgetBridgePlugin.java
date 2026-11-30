@@ -75,15 +75,41 @@ public class WidgetBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void session(PluginCall call) {
+        JSObject result = new JSObject();
+        result.put("token", new WidgetStore(getContext()).session());
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void saveSession(PluginCall call) {
+        String token = call.getString("token");
+        if (token == null || token.isEmpty()) {
+            call.reject("Missing session token");
+            return;
+        }
+        new WidgetStore(getContext()).saveSession(token);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void clearSession(PluginCall call) {
+        new WidgetStore(getContext()).clearSession();
+        call.resolve();
+    }
+
+    @PluginMethod
     public void saveToken(PluginCall call) {
         String id = call.getString("id");
         String token = call.getString("token");
-        String origin = call.getString("origin");
+        WidgetStore store = new WidgetStore(getContext());
+        String server = store.server();
+        String origin = (server != null && !server.isEmpty()) ? server : call.getString("origin");
         if (id == null || token == null || origin == null) {
             call.reject(getContext().getString(R.string.bridge_invalid_widget));
             return;
         }
-        new WidgetStore(getContext()).connect(id, token, origin);
+        store.connect(id, token, origin);
         UsageRefreshWorker.refreshNow(getContext());
         call.resolve();
     }

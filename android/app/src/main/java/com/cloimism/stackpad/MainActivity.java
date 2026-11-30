@@ -10,11 +10,16 @@ import com.getcapacitor.CapConfig;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.regex.Pattern;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     /** Shown from the APK when the paired PC cannot be reached. */
     public static final String OFFLINE_PAGE = "offline.html";
+    public static final String ACTION_OPEN_PAD = "com.cloimism.stackpad.OPEN_PAD";
+    public static final String EXTRA_ALERT_SECRET = "alert_secret";
+    private static final Pattern PAD_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -53,11 +58,43 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    /** Escapes a string as a double-quoted JS/JSON literal without depending on Android's org.json stub. */
+    private static String quoteJsString(String value) {
+        StringBuilder out = new StringBuilder(value.length() + 2);
+        out.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\' || c == '"') {
+                out.append('\\').append(c);
+            } else if (c < 0x20 || c > 0x7e) {
+                out.append(String.format("\\u%04x", (int) c));
+            } else {
+                out.append(c);
+            }
+        }
+        out.append('"');
+        return out.toString();
+    }
+
+    /** Returns a safe JS dispatch snippet only for valid pad IDs, or null if invalid. */
+    public static String buildSelectPadScript(String padId) {
+        if (padId == null || !PAD_ID_PATTERN.matcher(padId).matches()) {
+            return null;
+        }
+        return "window.dispatchEvent(new CustomEvent('select-pad', { detail: " + quoteJsString(padId) + " }));";
+    }
+
     private void handleIntent(Intent intent) {
-        if (intent == null) return;
-        String padId = intent.getStringExtra("pad_id");
-        if (padId != null && !padId.isEmpty() && getBridge() != null && getBridge().getWebView() != null) {
-            String script = "window.dispatchEvent(new CustomEvent('select-pad', { detail: '" + padId + "' }));";
+        if (intent == null || !ACTION_OPEN_PAD.equals(intent.getAction())) return;
+        String providedSecret = intent.getStringExtra(EXTRA_ALERT_SECRET);
+        String expectedSecret = new WidgetStore(this).alertSecret();
+        if (providedSecret == null || !MessageDigest.isEqual(
+                providedSecret.getBytes(StandardCharsets.UTF_8),
+                expectedSecret.getBytes(StandardCharsets.UTF_8))) {
+            return;
+        }
+        String script = buildSelectPadScript(intent.getStringExtra("pad_id"));
+        if (script != null && getBridge() != null && getBridge().getWebView() != null) {
             getBridge().getWebView().post(() -> getBridge().getWebView().evaluateJavascript(script, null));
         }
     }

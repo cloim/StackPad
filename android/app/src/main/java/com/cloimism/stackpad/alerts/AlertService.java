@@ -264,8 +264,10 @@ public class AlertService extends Service {
         }
 
         Intent intent = new Intent(this, MainActivity.class);
+        intent.setAction(MainActivity.ACTION_OPEN_PAD);
         if (!padId.isEmpty()) {
             intent.putExtra("pad_id", padId);
+            intent.putExtra(MainActivity.EXTRA_ALERT_SECRET, new WidgetStore(this).alertSecret());
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent pendingIntent = PendingIntent.getActivity(

@@ -2,8 +2,10 @@ package com.cloimism.stackpad.widget;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.util.Base64;
 import androidx.security.crypto.EncryptedSharedPreferences;
 import androidx.security.crypto.MasterKey;
+import java.security.SecureRandom;
 
 /** Keeps the widget token encrypted with an Android Keystore key, plus the last usage response for offline display. */
 public final class WidgetStore {
@@ -28,6 +30,9 @@ public final class WidgetStore {
     /** The PC address the app paired with; it outlives sign-outs so the app can reconnect. */
     public String server() { return preferences.getString("server", null); }
     public void saveServer(String url) { preferences.edit().putString("server", url).apply(); }
+    public String session() { return preferences.getString("session", null); }
+    public void saveSession(String token) { preferences.edit().putString("session", token).apply(); }
+    public void clearSession() { preferences.edit().remove("session").apply(); }
     public long fetchedAt() { return preferences.getLong("fetched_at", 0); }
     public String problem() { return preferences.getString("problem", null); }
     /** When the running refresh started, or 0; the widget shows a spinner meanwhile. */
@@ -56,5 +61,17 @@ public final class WidgetStore {
     /** A revoked device keeps no usage history, so the widget asks for a new login instead of showing stale numbers. */
     public void revoke(String message) {
         preferences.edit().remove("id").remove("token").remove("usage").remove("fetched_at").putString("problem", message).apply();
+    }
+
+    /** Per-install secret used to verify that pad-selection intents came from this app's own notifications. */
+    public synchronized String alertSecret() {
+        String secret = preferences.getString("alert_secret", null);
+        if (secret == null || secret.isEmpty()) {
+            byte[] bytes = new byte[32];
+            new SecureRandom().nextBytes(bytes);
+            secret = Base64.encodeToString(bytes, Base64.NO_WRAP);
+            preferences.edit().putString("alert_secret", secret).apply();
+        }
+        return secret;
     }
 }
