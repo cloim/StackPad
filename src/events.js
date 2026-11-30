@@ -1,5 +1,6 @@
 import { locale } from './i18n.js';
 import { nativeHeaders, serverOrigin } from './native.js';
+import { sessionHeaders } from './session.js';
 
 /**
  * Event stream client for StackPad backend SSE.
@@ -47,6 +48,7 @@ export function connectEvents({
       const headers = {
         'Accept': 'text/event-stream',
         'X-StackPad-Lang': locale,
+        ...sessionHeaders(),
         ...await nativeHeaders(),
       };
 

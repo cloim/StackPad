@@ -82,6 +82,31 @@ class TranslationTests(unittest.TestCase):
             response = client.delete('/api/pads/missing', headers={'Origin': 'http://127.0.0.1', 'X-StackPad-Lang': 'en'})
             self.assertEqual((response.status_code, response.json()['detail']), (404, 'Service not found.'))
 
+    def test_translate_skips_echoed_input_and_handles_pathological_strings_fast(self):
+        import time as _time
+        start = _time.perf_counter()
+        self.assertEqual(i18n.translate('/' * 4000, 'en'), '/' * 4000)
+        self.assertIsInstance(i18n.translate('a\n' * 1500, 'en'), str)
+        self.assertLess(_time.perf_counter() - start, 0.2)
+
+        with tempfile.TemporaryDirectory() as folder:
+            app = create_app(folder, folder)
+            client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
+            res = client.post('/api/pairing/claim',
+                              headers={'X-StackPad-Client': 'android', 'X-StackPad-Lang': 'en'},
+                              json={'message': '로그인해 주세요.'})
+            self.assertEqual(res.status_code, 422)
+            self.assertEqual(res.json()['detail'][0]['input']['message'], '로그인해 주세요.')
+
+    def test_frontend_rejects_unc_and_drive_paths_before_resolve(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            app = create_app(folder, folder)
+            client = TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 50000))
+            with patch.object(Path, 'resolve', side_effect=AssertionError('resolve must not be called')) as _:
+                for bad in ('/%5C%5C10.0.0.2%5Cshare%5Cx', '/C:/Windows/win.ini', 'http://127.0.0.1///10.0.0.2/share/x'):
+                    self.assertEqual(client.get(bad).status_code, 404)
+
 
 if __name__ == '__main__':
     unittest.main()

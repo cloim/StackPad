@@ -37,10 +37,10 @@ class WidgetTokens:
         temporary.write_text(json.dumps(self.records, ensure_ascii=False), 'utf-8')
         temporary.replace(self.path)
 
-    def issue(self, name, device=None):
+    def issue(self, name, device=None, email=None):
         token = secrets.token_urlsafe(32)
         record = {'id': uuid.uuid4().hex, 'name': name, 'hash': hashlib.sha256(token.encode()).hexdigest(),
-                  'created_at': time.time(), 'last_used_at': None, 'device': device}
+                  'created_at': time.time(), 'last_used_at': None, 'device': device, 'email': email}
         with self.lock:
             if len(self.records) >= MAX_DEVICES:
                 raise ValueError('위젯 연결 기기가 너무 많습니다. 사용하지 않는 기기를 해제해 주세요.')
@@ -67,6 +67,20 @@ class WidgetTokens:
             if len(remaining) != len(self.records):
                 self.records = remaining
                 self.save()
+
+    def revoke_email(self, email):
+        with self.lock:
+            remaining = [r for r in self.records if r.get('email') != email]
+            if len(remaining) != len(self.records):
+                self.records = remaining
+                self.save()
+
+    def is_valid(self, token):
+        if not isinstance(token, str) or not token:
+            return False
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock:
+            return any(secrets.compare_digest(r['hash'], digest) for r in self.records)
 
     def verify(self, token):
         if not isinstance(token, str) or not token:

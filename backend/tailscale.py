@@ -206,6 +206,25 @@ def serve_local_ports(name, ports):
         return ready
 
 
+def unserve_local_ports(name, ports):
+    """Remove background serve entries that StackPad created for ports no longer served."""
+    ports = sorted(set(ports))
+    if not ports or not executable():
+        return []
+    with _serve_lock:
+        web, _ = _all_web(json.loads(_run('serve', 'status', '--json') or '{}'))
+        removed = []
+        for port in ports:
+            entry = web.get(f'{name}:{port}')
+            if entry is None:
+                continue
+            target = ((entry.get('Handlers') or {}).get('/') or {}).get('Proxy', '').rstrip('/')
+            if target in _engine_targets(port):
+                _run('serve', f'--https={port}', 'off', timeout=60)
+                removed.append(port)
+        return removed
+
+
 def same_origin(url, scheme, host):
     """True when a request's scheme and Host header belong to the saved external address."""
     if not url:

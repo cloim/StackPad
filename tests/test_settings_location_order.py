@@ -78,6 +78,24 @@ class StorageTests(unittest.TestCase):
         self.assertEqual((self.target / 'logs/history.log').read_text('utf-8'), '기존 로그')
         self.assertTrue((self.target / 'custom-fixture.json').exists())
         self.assertEqual(resolve_data_dir(self.source), self.target.resolve())
+
+    def test_change_restricts_target_acl_and_rejects_unprotectable_folder(self):
+        import subprocess
+        self.storage.change(self.target)
+        acl_text = subprocess.run(
+            ['icacls', str(self.target)],
+            check=True, capture_output=True
+        ).stdout.decode('mbcs', errors='replace')
+        self.assertNotIn('BUILTIN\\Users', acl_text)
+        self.assertNotIn('Authenticated Users', acl_text)
+        self.assertIn('NT AUTHORITY\\SYSTEM:(OI)(CI)(F)', acl_text)
+
+        other = self.root / 'unprotectable'
+        other.mkdir()
+        with patch('storage_location.subprocess.run', side_effect=subprocess.CalledProcessError(1, 'icacls')):
+            with self.assertRaises(ValueError):
+                self.storage.change(other)
+        self.assertEqual(self.engine.data_dir, self.target.resolve())
         restored = Engine(resolve_data_dir(self.source))
         self.assertEqual(restored.config, self.engine.config)
         self.assertIsNotNone(SessionStore(self.target).get('fixture-session'))

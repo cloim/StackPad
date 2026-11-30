@@ -16,12 +16,13 @@ import { Toaster } from './components/Toast.jsx';
 import { Tooltip } from './components/Tooltip.jsx';
 import { DndContext, DragOverlay, KeyboardSensor, PointerSensor, useDraggable, useDroppable, useSensor, useSensors } from '@dnd-kit/core';
 import { SignIn } from './components/SignIn.jsx';
-import { appVersion, connectWidget, disconnectWidget, getAlertStatus, isNative, loadServer, nativeHeaders, serverOrigin, setAlertStatus } from './native.js';
+import { appVersion, clearNativeSession, connectWidget, disconnectWidget, getAlertStatus, isNative, loadServer, nativeHeaders, serverOrigin, setAlertStatus } from './native.js';
 import { PairPhone } from './components/PairPhone.jsx';
 import './theme.css';
 import './components/Modal/modal.css';
 import { LOCALES, locale, setLocale, t } from './i18n.js';
 import { connectEvents } from './events.js';
+import { clearSession, sessionHeaders, setSession, takeSessionCode } from './session.js';
 
 document.documentElement.classList.toggle('native-app', isNative);
 
@@ -44,10 +45,14 @@ function lastCommand(last) {
 const colors = ['#ef4444', '#da9281', '#f97316', '#be9537', '#e6d3a8', '#facc15', '#daf797', '#22c55e', '#97f7da', '#25bfd0', '#3b82f6', '#a8bbe6', '#a855f7', '#ef3994', '#eea0c7', '#f5f5f4'];
 const colorNames = [t('레드'), t('살몬'), t('오렌지'), t('머스터드'), t('베이지'), t('옐로'), t('라임'), t('그린'), t('민트'), t('청록'), t('블루'), t('하늘'), t('퍼플'), t('마젠타'), t('핑크'), t('화이트')];
 
+function desktopHeaders() {
+  return window.__TAURI_INTERNALS__ && window.__STACKPAD_CONTROL__ ? { 'X-StackPad-Control': window.__STACKPAD_CONTROL__ } : {};
+}
+
 async function api(path, options = {}) {
   let response;
   try {
-    response = await fetch(`${serverOrigin()}/api${path}`, { credentials: 'same-origin', ...options, headers: { 'Content-Type': 'application/json', 'X-StackPad-Lang': locale, ...await nativeHeaders(), ...options.headers } });
+    response = await fetch(`${serverOrigin()}/api${path}`, { credentials: 'same-origin', ...options, headers: { 'Content-Type': 'application/json', 'X-StackPad-Lang': locale, ...sessionHeaders(), ...desktopHeaders(), ...await nativeHeaders(), ...options.headers } });
   } catch {
     throw new Error(navigator.onLine ? t('관리 엔진과 연결을 확인해 주세요.') : t('네트워크 연결 후 다시 시도해 주세요.'));
   }
@@ -1043,7 +1048,7 @@ function App() {
   const onError = (message, action) => toast('error', message, action);
   const onNotice = message => toast('success', message);
   const closePanel = () => { if (panel === 'settings' && settingsDirty.current) setDiscardSettings(true); else setPanel(null); };
-  async function logout() { try { await disconnectWidget(api); await api('/logout', { method: 'POST' }); setServices([]); setSettings(null); setLoading(true); checkAuth(); } catch (e) { onError(e.message); } }
+  async function logout() { try { await disconnectWidget(api); await api('/logout', { method: 'POST' }); clearSession(); await clearNativeSession(); setServices([]); setSettings(null); setLoading(true); checkAuth(); } catch (e) { onError(e.message); } }
   if (!auth) return <div className="flex h-dvh flex-col items-center justify-center gap-5 bg-canvas text-[13px] text-[#515d47]"><Logo /><p>{authError || t('관리 엔진과 연결하고 있어요.')}</p>{authError && <button className="secondary" onClick={checkAuth}><RefreshCw size={16} />{t('다시 연결')}</button>}</div>;
   if (!auth.authenticated) return isNative ? <PairPhone api={api} logo={<Logo />} onPaired={checkAuth} /> : <SignIn auth={auth} api={api} logo={<Logo />} onLogin={checkAuth} />;
   const offline = !connected && !loading;
@@ -1075,4 +1080,17 @@ function App() {
   </div>;
 }
 
-loadServer().catch(error => console.warn(error)).finally(() => createRoot(document.getElementById('root')).render(<App />));
+async function bootstrap() {
+  await loadServer().catch(error => console.warn(error));
+  const code = takeSessionCode();
+  if (code) {
+    try {
+      const result = await api('/auth/exchange', { method: 'POST', body: JSON.stringify({ code }) });
+      if (result?.session) setSession(result.session);
+    } catch (error) {
+      console.warn(error);
+    }
+  }
+}
+
+bootstrap().finally(() => createRoot(document.getElementById('root')).render(<App />));

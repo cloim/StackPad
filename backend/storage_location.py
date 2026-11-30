@@ -2,11 +2,60 @@
 import copy
 import json
 import logging
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 from pathlib import Path
+
+
+def _current_user_sid():
+    import ctypes
+    from ctypes import wintypes
+    advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise OSError(ctypes.get_last_error(), 'OpenProcessToken failed')
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(token, 1, buf, needed, ctypes.byref(needed)):
+            raise OSError(ctypes.get_last_error(), 'GetTokenInformation failed')
+        sid_ptr = ctypes.c_void_p.from_buffer(buf).value
+        sid_str = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(ctypes.c_void_p(sid_ptr), ctypes.byref(sid_str)):
+            raise OSError(ctypes.get_last_error(), 'ConvertSidToStringSidW failed')
+        try:
+            return sid_str.value
+        finally:
+            kernel32.LocalFree(sid_str)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def restrict_directory_acl(path: Path):
+    """Restrict folder DACL to the current user, SYSTEM, and Administrators so other local accounts cannot tamper with it."""
+    if os.name != 'nt':
+        return
+    try:
+        sid = _current_user_sid()
+        subprocess.run(
+            ['icacls', str(path), '/inheritance:r', '/grant:r', f'*{sid}:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F'],
+            check=True, capture_output=True, stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError('다른 사용자가 쓸 수 있는 폴더에는 저장할 수 없습니다. NTFS 권한을 제한할 수 있는 폴더를 선택해 주세요.') from error
 
 
 def resolve_data_dir(bootstrap):
@@ -18,7 +67,10 @@ def resolve_data_dir(bootstrap):
     path = Path(data['path'])
     if not path.is_absolute() or not path.is_dir() or not (path / 'config.json').is_file():
         raise ValueError('설정과 로그 저장 폴더를 확인해 주세요.')
-    return path.resolve()
+    resolved = path.resolve()
+    if resolved != bootstrap:
+        restrict_directory_acl(resolved)
+    return resolved
 
 
 class StorageLocation:
@@ -47,6 +99,7 @@ class StorageLocation:
             try:
                 with tempfile.TemporaryFile(dir=target):
                     pass
+                restrict_directory_acl(target)
                 shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns('storage-location.json', '*.tmp'))
                 moved = copy.deepcopy(engine.config)
                 for service in moved['services']:

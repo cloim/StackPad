@@ -27,7 +27,7 @@ class EventHub:
     def register(self, topics: set[str] | list[str] | None = None):
         loop = asyncio.get_running_loop()
         queue = asyncio.Queue(maxsize=64)
-        sub = Subscriber(queue=queue, loop=loop, topics=set(topics) if topics else None)
+        sub = Subscriber(queue=queue, loop=loop, topics=None if topics is None else set(topics))
         with self.lock:
             self._subscribers.add(sub)
 

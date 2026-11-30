@@ -28,7 +28,7 @@ try {{
   $owner.TopMost=$true; $owner.ShowInTaskbar=$false; $owner.Opacity=0
   $owner.Show()
   $dialog=New-Object System.Windows.Forms.FolderBrowserDialog
-  $dialog.Description='{system_text(description)}'
+  $dialog.Description='{system_text(description).replace("'", "''")}'
   $dialog.SelectedPath='{initial}'
   $dialog.ShowNewFolderButton=$true
   $selected=$null

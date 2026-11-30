@@ -155,3 +155,26 @@ class TailnetDomainTests(unittest.TestCase):
         with patch('tailscale.host', return_value=None):
             self.assertEqual(self.engine.sync_tailnet_domains(), [])
         self.assertEqual(self.engine.pad_links()[pad_id]['domain'], '')
+
+    def test_unserves_stale_ports_when_pad_changes_or_is_deleted(self):
+        pad_id = self.save([self.component(port=40001)])
+        unserved = []
+        with patch('tailscale.host', return_value=self.HOST), \
+             patch('tailscale.serve_local_ports', side_effect=lambda h, p: set(p)), \
+             patch('tailscale.unserve_local_ports', side_effect=lambda h, p: unserved.append(sorted(p)) or list(p)):
+            self.engine.sync_tailnet_domains()
+            self.assertEqual(unserved, [])
+            # Changing port unserves the old port.
+            pad_id = self.engine.save_pad(PadInput(name='Pad', slot=0, color='#3b82f6', components=[self.component(port=40002)]), pad_id)
+            self.engine.sync_tailnet_domains()
+            self.assertEqual(unserved, [[40001]])
+            # Switching to production unserves the new port.
+            pad_id = self.engine.save_pad(PadInput(name='Pad', slot=0, color='#3b82f6', environment='production', components=[self.component(port=40002)]), pad_id)
+            self.engine.sync_tailnet_domains()
+            self.assertEqual(unserved, [[40001], [40002]])
+            # Re-enable dev and then delete pad.
+            pad_id = self.engine.save_pad(PadInput(name='Pad', slot=0, color='#3b82f6', environment='development', components=[self.component(port=40003)]), pad_id)
+            self.engine.sync_tailnet_domains()
+            self.engine.delete_pad(pad_id)
+            self.engine.sync_tailnet_domains()
+            self.assertEqual(unserved, [[40001], [40002], [40003]])

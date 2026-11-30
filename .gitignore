@@ -11,6 +11,11 @@ release/
 *.spec
 .test-data/
 %programdata%/
+.env*
+*.jks
+*.keystore
+*.pem
+*.key
 
 # Research, plans and reviews stay on the local machine.
 docs/

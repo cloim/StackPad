@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, LoaderCircle, LockKeyhole, Radio } from 'lucide-react';
 import { OAuthClientForm, OAuthGuide, TailscaleConnect } from './AuthSetup.jsx';
 import { t } from '../i18n.js';
+import { setSession } from '../session.js';
 
 const isDesktop = () => !!window.__TAURI_INTERNALS__;
 
@@ -80,7 +81,7 @@ export function SignIn({ auth, api, logo, onLogin }) {
         await new Promise(resolve => setTimeout(resolve, 1500));
         if (cancelled.current) break;
         const result = await api('/auth/desktop/claim', { method: 'POST', body: JSON.stringify(ticket) });
-        if (!result.pending) { onLogin(); return; }
+        if (!result.pending) { if (result.session) setSession(result.session); onLogin(); return; }
       }
       if (!cancelled.current) setError(t('로그인 시간이 지났습니다. 다시 로그인해 주세요.'));
     } catch (e) { setError(e.message); } finally { setWaiting(false); }

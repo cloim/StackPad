@@ -260,6 +260,49 @@ class EventsApiTests(unittest.IsolatedAsyncioTestCase):
             except asyncio.CancelledError:
                 pass
 
+    async def test_widget_token_empty_topics_is_rejected_and_empty_set_subscribes_to_nothing(self):
+        hub = EventHub()
+        q_empty, unsub = hub.register(set())
+        try:
+            hub.publish('services', {'x': 1})
+            await asyncio.sleep(0.05)
+            self.assertTrue(q_empty.empty())
+        finally:
+            unsub()
+
+        headers = {'Authorization': f'Bearer {self.token}'}
+        for query in ('', ',', '%2C'):
+            q, t = await self._open_stream(f'/api/events?topics={query}', headers=headers)
+            try:
+                msg = await asyncio.wait_for(q.get(), timeout=2.0)
+                self.assertEqual(msg['status'], 403)
+            finally:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+
+    async def test_revoked_session_closes_open_stream_without_delivering_new_events(self):
+        headers = {'Cookie': f'stackpad_session={self.cred}'}
+        queue, task = await self._open_stream('/api/events?topics=services', headers=headers)
+        try:
+            await asyncio.wait_for(queue.get(), timeout=2.0)  # 200
+            await asyncio.wait_for(queue.get(), timeout=2.0)  # : connected
+            await asyncio.wait_for(queue.get(), timeout=2.0)  # initial services
+            self.app.state.sessions.pop(self.cred)
+            self.app.state.engine.events.publish('services', {'secret': 'should-not-arrive'})
+            msg = await asyncio.wait_for(queue.get(), timeout=2.0)
+            self.assertEqual(msg['type'], 'http.response.body')
+            self.assertEqual(msg.get('body', b''), b'')
+            self.assertFalse(msg.get('more_body', False))
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
 
 if __name__ == '__main__':
     unittest.main()

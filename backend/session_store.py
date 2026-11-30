@@ -74,8 +74,11 @@ class SessionStore:
 
     def revoke_email(self, email):
         with self.lock:
+            revoked_devices = [key[:16] for key, record in self.records.items()
+                               if record['email'] == email and record['kind'] == 'device']
             self.records = {key: record for key, record in self.records.items() if record['email'] != email}
             self.save()
+            return revoked_devices
 
     def devices(self):
         with self.lock:

@@ -104,6 +104,7 @@ EN = {
     '설정된 외부 주소로 접속해 주세요.': 'Open StackPad at its configured remote address.',
     '화면 빌드를 확인해 주세요.': 'The web build is missing.',
     'StackPad가 실행 중인 PC에서 설정해 주세요.': 'Change this on the PC running StackPad.',
+    '이 PC의 StackPad 앱에서 요청해 주세요.': 'Please make this request from the StackPad app on this PC.',
     '원격 서버 패드는 이 PC에서 접속해 등록하고 변경해 주세요.': 'Add and change remote server pads from this PC.',
     'PC 앱 로그인은 이 PC에서만 진행할 수 있습니다.': 'PC app sign-in only works on this PC.',
     'Google 로그인을 취소했거나 시간이 지났습니다. 다시 로그인해 주세요.': 'Google sign-in was cancelled or timed out. Please sign in again.',
@@ -157,6 +158,7 @@ EN = {
     '현재 저장 폴더와 겹치지 않는 별도의 빈 폴더를 선택해 주세요.': 'Choose a separate empty folder that does not overlap the current one.',
     '기존 파일을 보존할 수 있도록 빈 폴더를 선택해 주세요.': 'Choose an empty folder so existing files stay safe.',
     '저장 폴더를 변경하지 못했습니다. 기존 위치와 데이터는 유지됩니다. 쓰기 권한과 여유 공간을 확인한 뒤 빈 폴더를 선택해 주세요.': 'Could not change the folder. The current folder and data are unchanged. Check write access and free space, then choose an empty folder.',
+    '다른 사용자가 쓸 수 있는 폴더에는 저장할 수 없습니다. NTFS 권한을 제한할 수 있는 폴더를 선택해 주세요.': 'Cannot store data in a folder writable by other users. Choose a folder where NTFS permissions can be restricted.',
     # Tailscale
     'Tailscale을 설치해 주세요.': 'Install Tailscale.',
     'Tailscale에 로그인하고 연결해 주세요.': 'Sign in to Tailscale and connect.',
@@ -218,27 +220,39 @@ SYSTEM = {
     '로그 명령 실패': 'Log command failed',
 }
 
-_TEMPLATES = [(re.compile('^' + re.sub(r'\\\{(\d+)\\\}', r'(?P<p\1>.*?)', re.escape(key)) + '$', re.S), value)
-              for key, value in EN.items() if re.search(r'\{\d+\}', key)]
+def _compile_template(key, value):
+    parts = re.split(r'\{\d+\}', key)
+    pattern = re.compile(re.sub(r'\\\{(\d+)\\\}', r'(?P<p\1>.*?)', re.escape(key)), re.S)
+    return pattern, parts[0], parts[-1], tuple(p for p in parts if p), value
+
+
+_TEMPLATES = [_compile_template(key, value) for key, value in EN.items() if re.search(r'\{\d+\}', key)]
 _VALUE_PREFIX = 'Value error, '
+MAX_TRANSLATE_LENGTH = 4096
+MAX_TRANSLATE_DEPTH = 8
 
 
-def translate(text, lang):
-    if lang != 'en' or not isinstance(text, str) or not text:
+def translate(text, lang, depth=0):
+    if lang != 'en' or not isinstance(text, str) or not text or len(text) > MAX_TRANSLATE_LENGTH or depth > MAX_TRANSLATE_DEPTH:
         return text
     if text.startswith(_VALUE_PREFIX):
-        return _VALUE_PREFIX + translate(text[len(_VALUE_PREFIX):], lang)
+        return _VALUE_PREFIX + translate(text[len(_VALUE_PREFIX):], lang, depth + 1)
     if text in EN:
         return EN[text]
-    for pattern, english in _TEMPLATES:
-        match = pattern.match(text)
+    for pattern, prefix, suffix, literals, english in _TEMPLATES:
+        if (prefix and not text.startswith(prefix)) or (suffix and not text.endswith(suffix)):
+            continue
+        if any(lit not in text for lit in literals):
+            continue
+        match = pattern.fullmatch(text)
         if match:
-            values = {name[1:]: translate(value, lang) for name, value in match.groupdict().items()}
+            values = {name[1:]: translate(value, lang, depth + 1) for name, value in match.groupdict().items()}
             return re.sub(r'\{(\d+)\}', lambda m: values.get(m.group(1), ''), english)
     return text
 
 
 FIELDS = {'detail', 'message', 'error', 'msg'}
+SKIP_KEYS = {'input', 'ctx'}
 
 
 def translate_payload(data, lang):
@@ -246,7 +260,11 @@ def translate_payload(data, lang):
     if lang != 'en':
         return data
     if isinstance(data, dict):
-        return {key: translate(value, lang) if key in FIELDS and isinstance(value, str) else translate_payload(value, lang) for key, value in data.items()}
+        return {
+            key: value if key in SKIP_KEYS
+            else (translate(value, lang) if key in FIELDS and isinstance(value, str) else translate_payload(value, lang))
+            for key, value in data.items()
+        }
     if isinstance(data, list):
         return [translate_payload(item, lang) for item in data]
     return data

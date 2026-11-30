@@ -81,7 +81,14 @@ class GoogleAuthTests(unittest.TestCase):
         state = query['state'][0]
         self.token.nonce = self.google.flows[state]['nonce']
         self.token.email = email
-        return client.get(CALLBACK_PATH, params={'state': state, 'code': 'code'}), query
+        response = client.get(CALLBACK_PATH, params={'state': state, 'code': 'code'})
+        location = response.headers.get('location', '')
+        if response.status_code == 303 and '#session_code=' in location:
+            code = parse_qs(urlsplit(location).fragment)['session_code'][0]
+            exchanged = client.post('/api/auth/exchange', json={'code': code})
+            self.assertEqual(exchanged.status_code, 200, exchanged.text)
+            client.headers['X-StackPad-Session'] = exchanged.json()['session']
+        return response, query
 
     def test_first_local_sign_in_becomes_owner(self):
         self.assertFalse(self.local.get('/api/auth').json()['configured'])
@@ -92,9 +99,12 @@ class GoogleAuthTests(unittest.TestCase):
         self.assertEqual(query['code_challenge_method'], ['S256'])
         self.assertEqual(self.token.calls[0]['redirect_uri'], 'http://127.0.0.1:48731' + CALLBACK_PATH)
         self.assertTrue(self.token.calls[0]['code_verifier'])
-        self.assertEqual((response.status_code, response.headers['location']), (303, '/'))
-        cookie = response.headers.get_list('set-cookie')
-        self.assertTrue(any(f'Max-Age={SESSION_TTL}' in c and 'HttpOnly' in c and 'SameSite=lax' in c for c in cookie))
+        self.assertEqual(response.status_code, 303)
+        self.assertTrue(response.headers['location'].startswith('/#session_code='))
+        # No persistent session cookie is issued; session lives in origin-scoped header/storage.
+        for c in response.headers.get_list('set-cookie'):
+            if 'stackpad_session=' in c:
+                self.assertIn('Max-Age=0', c)
         state = self.local.get('/api/auth').json()
         self.assertEqual((state['authenticated'], state['email'], state['owner']), (True, 'owner@example.com', True))
         self.assertEqual(self.google.accounts(), ['owner@example.com'])
@@ -112,8 +122,10 @@ class GoogleAuthTests(unittest.TestCase):
         self.assertIn('auth_error', response.headers['location'])
         self.assertFalse(external.get('/api/auth').json()['authenticated'])
         response, _ = self.sign_in_with_google(external)
-        self.assertEqual(response.headers['location'], '/')
-        self.assertTrue(any('Secure' in c for c in response.headers.get_list('set-cookie')))
+        self.assertTrue(response.headers['location'].startswith('/#session_code='))
+        for c in response.headers.get_list('set-cookie'):
+            if 'stackpad_session=' in c:
+                self.assertIn('Max-Age=0', c)
         self.assertTrue(external.get('/api/auth').json()['authenticated'])
         self.assertFalse(external.get('/api/auth').json()['local'])
 
@@ -149,19 +161,41 @@ class GoogleAuthTests(unittest.TestCase):
         self.assertEqual(self.external().get('/api/auth/settings').status_code, 403)
 
     def test_desktop_ticket_signs_in_the_app_window(self):
-        self.configure()
+        app = create_app(self.data, self.data, control_token='ctrl-secret')
+        app.state.google._keys = FakeKeys()
+        token = FakeTokenEndpoint(app.state.google)
+        app.state.google.http = token
+        unauth = TestClient(app, base_url='http://127.0.0.1:48731', client=('127.0.0.1', 50000), follow_redirects=False)
+        unauth.headers['Origin'] = 'http://127.0.0.1:48731'
+        desktop = TestClient(app, base_url='http://127.0.0.1:48731', client=('127.0.0.1', 50000), follow_redirects=False)
+        desktop.headers['Origin'] = 'http://127.0.0.1:48731'
+        desktop.headers['X-StackPad-Control'] = 'ctrl-secret'
+
+        self.assertEqual(unauth.put('/api/auth/client', json={'client_id': CLIENT_ID, 'client_secret': 'secret'}).status_code, 403)
+        self.assertEqual(unauth.get('/api/auth/settings').status_code, 403)
+        self.assertEqual(unauth.get('/api/auth/google/start').status_code, 403)
+        self.assertEqual(desktop.put('/api/auth/client', json={'client_id': CLIENT_ID, 'client_secret': 'secret'}).status_code, 200)
+        self.assertEqual(unauth.post('/api/auth/desktop').status_code, 403)
+
         with patch('main.os.startfile', create=True) as opened:
-            ticket = self.local.post('/api/auth/desktop').json()
+            ticket = desktop.post('/api/auth/desktop').json()
         self.assertIn(f"ticket={ticket['ticket']}", opened.call_args[0][0])
-        self.assertTrue(self.local.post('/api/auth/desktop/claim', json=ticket).json()['pending'])
-        browser = self.client('http://127.0.0.1:48731', '127.0.0.1')
-        response, _ = self.sign_in_with_google(browser, ticket=ticket['ticket'])
+        self.assertEqual(unauth.post('/api/auth/desktop/claim', json=ticket).status_code, 403)
+        self.assertTrue(desktop.post('/api/auth/desktop/claim', json=ticket).json()['pending'])
+        browser = TestClient(app, base_url='http://127.0.0.1:48731', client=('127.0.0.1', 50000), follow_redirects=False)
+        start = browser.get(f"/api/auth/google/start?ticket={ticket['ticket']}")
+        self.assertEqual(start.status_code, 303)
+        state = parse_qs(urlsplit(start.headers['location']).query)['state'][0]
+        token.nonce = app.state.google.flows[state]['nonce']
+        token.email = 'owner@example.com'
+        response = browser.get(CALLBACK_PATH, params={'state': state, 'code': 'code'})
         self.assertEqual(response.status_code, 200)
         self.assertFalse(browser.get('/api/auth').json()['authenticated'])
-        claimed = self.local.post('/api/auth/desktop/claim', json=ticket)
+        claimed = desktop.post('/api/auth/desktop/claim', json=ticket)
         self.assertFalse(claimed.json()['pending'])
-        self.assertTrue(self.local.get('/api/auth').json()['authenticated'])
-        self.assertEqual(self.local.post('/api/auth/desktop/claim', json=ticket).status_code, 409)
+        desktop.headers['X-StackPad-Session'] = claimed.json()['session']
+        self.assertTrue(desktop.get('/api/auth').json()['authenticated'])
+        self.assertEqual(desktop.post('/api/auth/desktop/claim', json=ticket).status_code, 409)
 
     def test_accounts_and_revocation(self):
         sign_in(self.app, self.local)
@@ -175,6 +209,26 @@ class GoogleAuthTests(unittest.TestCase):
         self.assertEqual(self.local.delete('/api/auth/accounts/friend@example.com').status_code, 200)
         self.assertEqual(friend.get('/api/services').status_code, 401)
 
+    def test_removing_account_revokes_its_widget_tokens(self):
+        sign_in(self.app, self.local)
+        self.local.post('/api/auth/accounts', json={'email': 'friend@example.com'})
+        self.google.save_external_url(EXTERNAL)
+        phone = TestClient(self.app, base_url=EXTERNAL, client=('127.0.0.1', 50001), headers={'X-StackPad-Client': 'android', 'X-Forwarded-For': '100.64.0.3'})
+        sign_in(self.app, phone, 'friend@example.com', kind='device', name='Pixel')
+        widget = phone.post('/api/widget/tokens', json={'name': 'Pixel'}).json()
+        self.assertEqual(self.local.delete('/api/auth/accounts/friend@example.com').status_code, 200)
+        with patch('main.collect_usage', return_value=[]):
+            self.assertEqual(phone.get('/api/widget/usage', headers={'Authorization': 'Bearer ' + widget['token']}).status_code, 401)
+        self.assertEqual(phone.get('/api/alerts', headers={'Authorization': 'Bearer ' + widget['token']}).status_code, 401)
+
+    def test_per_client_rate_limit_does_not_lock_out_loopback_owner(self):
+        self.configure()
+        attacker = TestClient(self.app, base_url='http://127.0.0.1:48731', client=('10.0.0.5', 50000), follow_redirects=False)
+        for _ in range(100):
+            attacker.get('/api/auth/google/start')
+        self.assertEqual(attacker.get('/api/auth/google/start').status_code, 429)
+        self.assertEqual(self.local.get('/api/auth/google/start').status_code, 303)
+
     def test_pairing_creates_revocable_device(self):
         sign_in(self.app, self.local)
         self.assertEqual(self.local.post('/api/pairing').status_code, 409)
@@ -185,6 +239,7 @@ class GoogleAuthTests(unittest.TestCase):
         self.assertEqual(phone.post('/api/pairing/claim', json={'code': 'wrong', 'name': 'Pixel'}).status_code, 403)
         claimed = phone.post('/api/pairing/claim', json={'code': pairing['code'], 'name': 'Pixel'})
         self.assertEqual(claimed.status_code, 200, claimed.text)
+        phone.headers['X-StackPad-Session'] = claimed.json()['session']
         self.assertEqual(phone.post('/api/pairing/claim', json={'code': pairing['code'], 'name': 'Pixel'}).status_code, 403)
         self.assertEqual(phone.get('/api/services').status_code, 200)
         widget = phone.post('/api/widget/tokens', json={'name': 'Pixel'}).json()

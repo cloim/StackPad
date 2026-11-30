@@ -1,6 +1,8 @@
 import argparse
 import asyncio
 import contextlib
+import hashlib
+import hmac
 import html
 import json
 import logging
@@ -12,7 +14,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from typing import Literal
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -42,7 +44,7 @@ from system_metrics import SystemMetrics
 
 
 # Keep in step with package.json; tests/test_version.py checks it.
-VERSION = '1.1.48'
+VERSION = '1.1.49'
 TAILSCALE_CHECK_SECONDS = 60
 
 
@@ -55,7 +57,9 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     storage_location = StorageLocation(engine, sessions, location_file or Path(data_dir) / 'storage-location.json')
     engine.bootstrap_dir = storage_location.pointer.parent
     attempts = defaultdict(deque)
-    SESSION_COOKIE, STATE_COOKIE = 'stackpad_session', 'stackpad_oauth'
+    SESSION_COOKIE, STATE_COOKIE, SESSION_HEADER = 'stackpad_session', 'stackpad_oauth', 'x-stackpad-session'
+    HANDOFF_TTL = 60
+    handoff_codes = {}
     auth_lock = threading.RLock()
     lookup_session = session_lookup or sessions.get
 
@@ -85,6 +89,13 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         yield
         engine.closed.set()
         engine.wake.set()
+        if engine_port:
+            try:
+                host = tailscale.host()
+                if host:
+                    tailscale.unserve_local_ports(host, engine.config.get('tailscale_served_ports', []))
+            except Exception:
+                pass
         system_metrics.close()
 
     def watch_tailscale():
@@ -197,8 +208,11 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
             return JSONResponse({'detail': str(error).strip("'")}, status_code=code)
         app.add_exception_handler(exception_type, handler)
 
+    def session_credential(request):
+        return request.headers.get(SESSION_HEADER) or request.cookies.get(SESSION_COOKIE)
+
     def current_session(request):
-        return lookup_session(request.cookies.get(SESSION_COOKIE))
+        return lookup_session(session_credential(request))
 
     def authenticated(request: Request):
         record = current_session(request)
@@ -207,45 +221,77 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         raise HTTPException(401, '로그인해 주세요.')
 
     def is_local(request):
-        host = request.client.host if request.client else '127.0.0.1'
+        if not request.client:
+            return False
+        host = request.client.host
         # Tailscale keeps the original Host and adds X-Forwarded-For, so proxied requests never pass as this PC.
         return (host in ('127.0.0.1', '::1') and request.url.hostname in ('localhost', '127.0.0.1', '::1')
                 and not request.headers.get('x-forwarded-for') and not tailscale.same_origin(google.external_url, request.url.scheme, request.headers.get('host')))
+
+    def has_control_token(request):
+        return bool(control_token) and secrets.compare_digest(request.headers.get('x-stackpad-control', ''), control_token)
 
     def local_only(request: Request):
         if not is_local(request):
             raise HTTPException(403, 'StackPad가 실행 중인 PC에서 설정해 주세요.')
 
-    def setup_access(request: Request):
-        # Before the owner signs in, this PC may configure sign-in without a session.
+    def desktop_control(request: Request):
         local_only(request)
-        if google.owner and not current_session(request):
-            raise HTTPException(401, '로그인해 주세요.')
+        if not has_control_token(request):
+            raise HTTPException(403, '이 PC의 StackPad 앱에서 요청해 주세요.')
+
+    def setup_access(request: Request):
+        # Before the owner signs in, this PC's desktop app may configure sign-in without a session.
+        local_only(request)
+        if google.owner:
+            if not current_session(request):
+                raise HTTPException(401, '로그인해 주세요.')
+        elif control_token and not has_control_token(request):
+            raise HTTPException(403, '이 PC의 StackPad 앱에서 요청해 주세요.')
 
     def limit(request, name, per_client=10, overall=50):
-        # Also cap globally to bound work when proxy source identities vary.
+        # Also cap globally for non-local callers to bound work when proxy source identities vary.
         now = time.time()
         client_host = request.client.host if request.client else '127.0.0.1'
+        keys = [(f'{name}:{client_host}', per_client)]
+        if not is_local(request):
+            keys.insert(0, (f'{name}:global', overall))
         with auth_lock:
-            for key in (f'{name}:global', f'{name}:{client_host}'):
+            queues = []
+            for key, cap in keys:
                 queue = attempts[key]
                 while queue and queue[0] < now - 300:
                     queue.popleft()
-                if len(queue) >= (overall if key.endswith(':global') else per_client):
+                if len(queue) >= cap:
                     raise HTTPException(429, '잠시 후 다시 시도해 주세요.')
+                queues.append(queue)
+            for queue in queues:
                 queue.append(now)
 
     def session_response(request, email, kind='browser', name='', body=None, redirect=None):
         token = secrets.token_urlsafe(32)
         sessions.create(token, email, kind, name)
-        response = RedirectResponse(redirect, status_code=303) if redirect else JSONResponse(body or {'ok': True})
-        max_age = DEVICE_TTL if kind == 'device' else SESSION_TTL
-        response.set_cookie(SESSION_COOKIE, token, httponly=True, secure=request.url.scheme == 'https', samesite='lax', max_age=max_age)
+        if redirect:
+            code = secrets.token_urlsafe(24)
+            now = time.time()
+            with auth_lock:
+                for key in [k for k, (_, ts) in handoff_codes.items() if now - ts >= HANDOFF_TTL]:
+                    handoff_codes.pop(key, None)
+                handoff_codes[code] = (token, now)
+            sep = '&' if '#' in redirect else '#'
+            response = RedirectResponse(f'{redirect}{sep}session_code={code}', status_code=303)
+        else:
+            payload = dict(body or {'ok': True})
+            payload['session'] = token
+            response = JSONResponse(payload)
+        # Clear any legacy host-scoped session cookie so browsers never send it to pad ports.
+        response.delete_cookie(SESSION_COOKIE, path='/api')
+        response.delete_cookie(SESSION_COOKIE, path='/')
         return response
 
     def redirect_uri(request):
         if is_local(request):
-            return f'http://127.0.0.1:{request.url.port or 80}{CALLBACK_PATH}'
+            return f'http://127.0.0.1:{engine_port or request.url.port or 80}{CALLBACK_PATH}'
         if tailscale.same_origin(google.external_url, request.url.scheme, request.headers.get('host')):
             return google.external_url + CALLBACK_PATH
         raise HTTPException(403, '설정된 외부 주소로 접속해 주세요.')
@@ -260,8 +306,11 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         return HTMLResponse(page, status_code=status_code)
 
     @app.get('/api/health')
-    def health():
-        return {'app': 'stackpad', 'version': VERSION}
+    def health(nonce: str = ''):
+        body = {'app': 'stackpad', 'version': VERSION}
+        if control_token and nonce and len(nonce) <= 128:
+            body['proof'] = hmac.new(control_token.encode('utf-8'), nonce.encode('utf-8'), hashlib.sha256).hexdigest()
+        return body
 
     def touches_remote(pad_id):
         try:
@@ -289,6 +338,8 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
             return RedirectResponse(f'http://127.0.0.1:{request.url.port or 80}/api/auth/google/start{query}', status_code=303)
         if ticket and not is_local(request):
             raise HTTPException(403, 'PC 앱 로그인은 이 PC에서만 진행할 수 있습니다.')
+        if not google.owner and control_token and not ticket and not has_control_token(request):
+            raise HTTPException(403, '이 PC의 StackPad 앱에서 요청해 주세요.')
         try:
             url, state = google.begin(redirect_uri(request), is_local(request), ticket)
         except (RuntimeError, ValueError) as error:
@@ -324,7 +375,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         response.delete_cookie(STATE_COOKIE, path=CALLBACK_PATH)
         return response
 
-    @app.post('/api/auth/desktop', dependencies=[Depends(local_only)])
+    @app.post('/api/auth/desktop', dependencies=[Depends(desktop_control)])
     def desktop_login(request: Request):
         limit(request, 'desktop', 20, 100)
         ticket, secret = google.create_ticket()
@@ -336,18 +387,39 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         ticket: str = Field(min_length=1, max_length=100)
         secret: str = Field(min_length=1, max_length=100)
 
-    @app.post('/api/auth/desktop/claim', dependencies=[Depends(local_only)])
+    @app.post('/api/auth/desktop/claim', dependencies=[Depends(desktop_control)])
     def desktop_claim(values: DesktopClaim, request: Request):
         email = google.claim_ticket(values.ticket, values.secret)
         if email is None:
             return {'pending': True}
         return session_response(request, email, body={'pending': False})
 
+    class SessionExchange(BaseModel):
+        code: str = Field(min_length=1, max_length=128)
+
+    @app.post('/api/auth/exchange')
+    def exchange_session(values: SessionExchange, request: Request):
+        limit(request, 'exchange', 20, 100)
+        now = time.time()
+        with auth_lock:
+            entry = handoff_codes.pop(values.code, None)
+        if not entry or now - entry[1] >= HANDOFF_TTL:
+            raise HTTPException(403, '로그인 시간이 지났습니다. 다시 로그인해 주세요.')
+        response = JSONResponse({'session': entry[0]})
+        response.delete_cookie(SESSION_COOKIE, path='/api')
+        response.delete_cookie(SESSION_COOKIE, path='/')
+        return response
+
     @app.post('/api/logout')
     def logout(request: Request):
-        sessions.pop(request.cookies.get(SESSION_COOKIE))
+        credential = session_credential(request)
+        device = sessions.device_id(credential)
+        sessions.pop(credential)
+        if device:
+            widget_tokens.revoke_device(device)
         response = JSONResponse({'ok': True})
-        response.delete_cookie(SESSION_COOKIE)
+        response.delete_cookie(SESSION_COOKIE, path='/api')
+        response.delete_cookie(SESSION_COOKIE, path='/')
         return response
 
     @app.get('/api/auth/settings', dependencies=[Depends(setup_access)])
@@ -376,7 +448,10 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     @app.delete('/api/auth/accounts/{email}', dependencies=[Depends(local_only), Depends(authenticated)])
     def remove_account(email: str):
         removed = google.remove_account(email)
-        sessions.revoke_email(removed)
+        revoked_devices = sessions.revoke_email(removed)
+        widget_tokens.revoke_email(removed)
+        for device_id in revoked_devices:
+            widget_tokens.revoke_device(device_id)
         return {'ok': True}
 
     @app.get('/api/tailscale', dependencies=[Depends(setup_access)])
@@ -417,7 +492,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
     @app.get('/api/devices', dependencies=[Depends(authenticated)])
     def list_devices(request: Request):
-        return {'devices': sessions.devices(), 'current': sessions.device_id(request.cookies.get(SESSION_COOKIE))}
+        return {'devices': sessions.devices(), 'current': sessions.device_id(session_credential(request))}
 
     @app.delete('/api/devices/{device_id}', dependencies=[Depends(authenticated)])
     def revoke_device(device_id: str):
@@ -430,17 +505,12 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         enabled = engine.config.get('usage_providers', [])
         return {'providers': collect_usage(refresh=refresh == 1, enabled=enabled, dirs=engine.config.get('usage_dirs')), 'enabled': enabled}
 
-    def desktop_control(request: Request):
-        """Only StackPad.exe on this PC holds the control token."""
-        if not control_token or not secrets.compare_digest(request.headers.get('x-stackpad-control', ''), control_token):
-            raise HTTPException(403, 'StackPad가 실행 중인 PC에서 설정해 주세요.')
-
-    @app.get('/api/desktop/usage', dependencies=[Depends(local_only), Depends(desktop_control)])
+    @app.get('/api/desktop/usage', dependencies=[Depends(desktop_control)])
     def desktop_usage():
         return usage()
 
     # The tray menu offers the Tailscale address once one is connected.
-    @app.get('/api/desktop/info', dependencies=[Depends(local_only), Depends(desktop_control)])
+    @app.get('/api/desktop/info', dependencies=[Depends(desktop_control)])
     def desktop_info():
         return {'external_url': google.external_url}
 
@@ -450,7 +520,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         stdin: str = Field(default='', max_length=1_000_000)
 
     # StackPad.exe forwards its command line here with the same token the tray uses.
-    @app.post('/api/cli', dependencies=[Depends(local_only), Depends(desktop_control)])
+    @app.post('/api/cli', dependencies=[Depends(desktop_control)])
     def command_line(values: CliCommand, request: Request):
         code, output, error = cli.run(engine, values.args, values.cwd, values.stdin, request_lang(request.headers), VERSION)
         return {'exit_code': code, 'output': output, 'error': error}
@@ -458,9 +528,13 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     class WidgetDevice(BaseModel):
         name: str = Field(min_length=1, max_length=60)
 
-    @app.post('/api/widget/tokens', dependencies=[Depends(authenticated)])
-    def issue_widget_token(values: WidgetDevice, request: Request):
-        token_id, token = widget_tokens.issue(values.name.strip() or 'Android', sessions.device_id(request.cookies.get(SESSION_COOKIE)))
+    @app.post('/api/widget/tokens')
+    def issue_widget_token(values: WidgetDevice, request: Request, session=Depends(authenticated)):
+        token_id, token = widget_tokens.issue(
+            values.name.strip() or 'Android',
+            sessions.device_id(session_credential(request)),
+            email=session.get('email'),
+        )
         return {'id': token_id, 'token': token}
 
     @app.get('/api/widget/tokens', dependencies=[Depends(authenticated)])
@@ -496,7 +570,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         control = request.headers.get('x-stackpad-control', '')
         is_desktop = bool(control_token) and is_local(request) and secrets.compare_digest(control, control_token)
         scheme, _, auth_token = request.headers.get('authorization', '').partition(' ')
-        widget_token_cand = auth_token if scheme.lower() == 'bearer' else request.query_params.get('token', '')
+        widget_token_cand = auth_token if scheme.lower() == 'bearer' else ''
         is_widget = bool(widget_token_cand) and widget_tokens.verify(widget_token_cand)
         if not (session_record or is_desktop or is_widget):
             raise HTTPException(401, '로그인해 주세요.')
@@ -531,17 +605,27 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         control = request.headers.get('x-stackpad-control', '')
         is_desktop = bool(control_token) and is_local(request) and secrets.compare_digest(control, control_token)
         scheme, _, auth_token = request.headers.get('authorization', '').partition(' ')
-        widget_token_cand = auth_token if scheme.lower() == 'bearer' else request.query_params.get('token', '')
+        widget_token_cand = auth_token if scheme.lower() == 'bearer' else ''
         is_widget = bool(widget_token_cand) and widget_tokens.verify(widget_token_cand)
 
         if is_widget:
-            if requested_topics - {'alert'}:
+            if not requested_topics or (requested_topics - {'alert'}):
                 raise HTTPException(403, '위젯 토큰은 알림만 수신할 수 있습니다.')
-            active_topics = requested_topics & {'alert'}
+            active_topics = {'alert'}
         elif session_record or is_desktop:
             active_topics = requested_topics
         else:
             raise HTTPException(401, '로그인해 주세요.')
+
+        session_cred = session_credential(request)
+
+        async def still_authorized():
+            if is_desktop:
+                return True
+            if is_widget:
+                return widget_tokens.is_valid(widget_token_cand)
+            record = await asyncio.to_thread(lookup_session, session_cred) if session_lookup else current_session(request)
+            return bool(record)
 
         lang = request_lang(request.headers)
 
@@ -566,11 +650,15 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                 while True:
                     try:
                         topic, data = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        if not await still_authorized():
+                            break
                         event_id += 1
                         # Settings depend on who is asking (a phone cannot pick a PC folder), so each subscriber rebuilds its own.
                         payload_str = encode(settings_payload(request) if topic == 'settings' else data)
                         yield f"id: {event_id}\nevent: {topic}\ndata: {payload_str}\n\n"
                     except asyncio.TimeoutError:
+                        if not await still_authorized():
+                            break
                         yield ": ping\n\n"
             finally:
                 unsub()
@@ -683,6 +771,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     @app.delete('/api/pads/{pad_id}', dependencies=[Depends(authenticated)])
     def delete_pad(pad_id: str):
         engine.delete_pad(pad_id)
+        sync_tailnet_domains_soon()
         return {'ok': True}
 
     class PadColor(BaseModel):
@@ -919,13 +1008,18 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
     @app.get('/{path:path}')
     def frontend(path: str):
+        if path == 'api' or path.startswith('api/') or '\\' in path or ':' in path or '\x00' in path or path.startswith('/'):
+            raise HTTPException(404)
+        parts = PurePosixPath(path).parts if path else ()
+        if any(part in ('', '.', '..') for part in parts):
+            raise HTTPException(404)
         root = Path(web_dir).resolve()
-        target = (root / path).resolve()
-        if not target.is_relative_to(root) or path.startswith('api/'):
+        target = root.joinpath(*parts).resolve()
+        if not target.is_relative_to(root):
             raise HTTPException(404)
         if target.is_file():
             return FileResponse(target)
-        if not path or '.' not in Path(path).name:
+        if not path or '.' not in parts[-1]:
             index = root / 'index.html'
             if index.is_file():
                 return FileResponse(index)
@@ -951,9 +1045,11 @@ if __name__ == '__main__':
     engine_logs_dir = Path(args.data_dir) / 'logs'
     engine_logs_dir.mkdir(parents=True, exist_ok=True)
     nested_engine_dir = engine_logs_dir / 'engine'
-    if nested_engine_dir.is_dir():
+    if nested_engine_dir.is_dir() and not nested_engine_dir.is_symlink() and not (hasattr(os.path, 'isjunction') and os.path.isjunction(nested_engine_dir)):
         try:
             for item in list(nested_engine_dir.iterdir()):
+                if item.is_symlink() or (hasattr(os.path, 'isjunction') and os.path.isjunction(item)):
+                    continue
                 target = engine_logs_dir / item.name
                 if not target.exists():
                     shutil.move(item, target)

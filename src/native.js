@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { setSession } from './session.js';
 
 // Android 앱은 페어링 전에는 APK의 화면으로 QR 페어링을 받고, 페어링 뒤에는 PC 외부 주소의 화면을 직접 연다(MainActivity).
 // APK 화면에서는 CapacitorHttp가 fetch를 네이티브 요청으로 바꾸므로 교차 출처 제약 없이 로그인 쿠키를 함께 보낼 수 있다.
@@ -14,6 +15,15 @@ const TEST_BUILD = import.meta.env.VITE_ANDROID_TEST === '1';
 export async function loadServer() {
   if (!isNative) return;
   server = (await WidgetBridge.server()).url || '';
+  try {
+    const saved = (await WidgetBridge.session()).token || '';
+    if (saved) setSession(saved);
+  } catch {}
+}
+
+export async function clearNativeSession() {
+  if (!isNative) return;
+  try { await WidgetBridge.clearSession(); } catch {}
 }
 
 export function serverOrigin() {
@@ -49,7 +59,11 @@ export async function pair(api, link) {
   server = parsed.server;
   try {
     const { device } = await WidgetBridge.status();
-    await api('/pairing/claim', { method: 'POST', body: JSON.stringify({ code: parsed.code, name: device || 'Android' }) });
+    const claimed = await api('/pairing/claim', { method: 'POST', body: JSON.stringify({ code: parsed.code, name: device || 'Android' }) });
+    if (claimed?.session) {
+      setSession(claimed.session);
+      await WidgetBridge.saveSession({ token: claimed.session }).catch(() => {});
+    }
     await WidgetBridge.saveServer({ url: parsed.server });
   } catch (error) {
     server = previous;
