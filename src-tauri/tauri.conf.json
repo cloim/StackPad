@@ -43,6 +43,7 @@
   "mainBinaryName": "StackPad",
   "plugins": {
     "updater": {
+      "requireSignedVersion": true,
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFDNTNENTQ5RjA4NzZFQUMKUldTc2JvZndTZFZUckpOTlZmaGVnMnpHWGdOdmZuMCtoZXFUTVdxQnoyTmE1dFhuT0ZzbDYwRmIK",
       "endpoints": [
         "https://github.com/cloim/StackPad/releases/latest/download/latest.json"

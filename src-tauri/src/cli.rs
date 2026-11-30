@@ -79,6 +79,13 @@ fn request(address: &str, body: &str) -> Result<Value, Failure> {
         "StackPad 엔진에 연결하지 못했습니다. StackPad를 실행한 다음 다시 시도해 주세요. (예: StackPad.exe --hidden)",
         "Could not reach the StackPad engine. Start StackPad and try again (for example StackPad.exe --hidden)."));
     let token = token_file().and_then(|path| fs::read_to_string(path).ok()).ok_or_else(not_running)?;
+    match crate::shared::verify_engine_health(address, Some(&token)) {
+        Ok(true) => {}
+        Ok(false) => return Err(Failure::Rejected(crate::text(
+            "엔진이 요청을 거부했습니다. StackPad를 다시 시작한 다음 시도해 주세요.",
+            "The engine refused the request. Restart StackPad and try again."))),
+        Err(()) => return Err(not_running()),
+    }
     let target: SocketAddr = address.to_socket_addrs().ok().and_then(|mut found| found.next()).ok_or_else(not_running)?;
     let mut stream = TcpStream::connect_timeout(&target, Duration::from_millis(800)).map_err(|_| not_running())?;
     // Group starts wait for each component, so give long commands time to answer.

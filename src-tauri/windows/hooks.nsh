@@ -13,6 +13,7 @@
 
 !macro NSIS_HOOK_PREUNINSTALL
   nsExec::Exec 'taskkill /F /IM StackPadEngine.exe'
+  nsExec::Exec 'cmd /c tailscale serve --https=48731 off >nul 2>&1'
   Delete "$SMSTARTUP\StackPad.lnk"
 !macroend
 

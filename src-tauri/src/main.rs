@@ -24,13 +24,12 @@ const RELEASES: &str = "https://github.com/cloim/StackPad/releases/latest";
 enum Probe { Ready, Other, Free }
 
 fn probe() -> Probe {
-    let address: SocketAddr = ENGINE.parse().unwrap();
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(300)) else { return Probe::Free; };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    if stream.write_all(format!("GET /api/health HTTP/1.1\r\nHost: {ENGINE}\r\nConnection: close\r\n\r\n").as_bytes()).is_err() { return Probe::Other; }
-    let mut reply = String::new();
-    let _ = stream.read_to_string(&mut reply);
-    if reply.starts_with("HTTP/1.1 200") && reply.contains("\"app\":\"stackpad\"") { Probe::Ready } else { Probe::Other }
+    let token = config_dir().and_then(|dir| fs::read_to_string(dir.join("control-token")).ok());
+    match shared::verify_engine_health(ENGINE, token.as_deref()) {
+        Ok(true) => Probe::Ready,
+        Ok(false) => Probe::Other,
+        Err(()) => Probe::Free,
+    }
 }
 
 fn start_engine() -> Result<(), Box<dyn std::error::Error>> {
@@ -219,10 +218,9 @@ fn watch_alerts(app: AppHandle) {
 
 // Blocks until the box is closed, so call it away from the UI thread. True when the user chose Yes.
 fn message_box(message: &str, ask: bool) -> bool {
-    let message = message.replace('\'', "''");
     let buttons = if ask { "YesNo" } else { "OK" };
-    let script = format!("Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('{message}', 'StackPad', '{buttons}')");
-    Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).creation_flags(0x08000000).stdin(Stdio::null()).output()
+    let script = format!("Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show($env:SP_MSG, 'StackPad', '{buttons}')");
+    Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).env("SP_MSG", message).creation_flags(0x08000000).stdin(Stdio::null()).output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim() == "Yes").unwrap_or(false)
 }
 
@@ -440,10 +438,17 @@ fn main() {
                 return Err(error);
             }
             let hidden = std::env::args().any(|arg| arg == "--hidden");
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(format!("http://{ENGINE}").parse()?))
+            let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(format!("http://{ENGINE}").parse()?))
                 // Let WebView2 deliver HTML drag/drop to pad and padset controls on Windows.
                 .disable_drag_drop_handler()
-                .title("StackPad").inner_size(WINDOW_WIDTH, WINDOW_HEIGHT).resizable(true).maximizable(false).visible(false).skip_taskbar(true).build()?;
+                .title("StackPad").inner_size(WINDOW_WIDTH, WINDOW_HEIGHT).resizable(true).maximizable(false).visible(false).skip_taskbar(true);
+            if let Some(token) = fs::read_to_string(config_dir().map(|d| d.join("control-token")).unwrap_or_default()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                let quoted = serde_json::to_string(&token)?;
+                builder = builder.initialization_script(&format!(
+                    "if (location.origin === 'http://{ENGINE}') Object.defineProperty(window, '__STACKPAD_CONTROL__', {{ value: {quoted}, enumerable: false }});"
+                ));
+            }
+            let window = builder.build()?;
             if !restore(&window)? { dock(&window, false)?; }
             if !hidden { window.show()?; }
             let (handle, pending) = (window.clone(), Arc::new(AtomicU64::new(0)));
