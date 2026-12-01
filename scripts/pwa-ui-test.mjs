@@ -25,7 +25,9 @@ try {
   const session = await page.context().newCDPSession(page);
   const { installabilityErrors: installErrors } = await session.send('Page.getInstallabilityErrors');
   expect(installErrors).toEqual([]);
-  await context.addCookies([{ name: 'stackpad_session', value: sessionToken, url: base }]);
+  await context.addInitScript(({ origin, value }) => {
+    if (location.origin === origin && !localStorage.getItem('stackpad_session')) localStorage.setItem('stackpad_session', value);
+  }, { origin: new URL(base).origin, value: sessionToken });
   await page.reload();
   await expect(page.getByRole('main', { name: '서비스 패드' })).toBeVisible();
   const cachedUrls = await page.evaluate(async () => {

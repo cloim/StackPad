@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::{fs, io::{Read, Write}, net::{TcpStream, SocketAddr}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
+use std::{fs, io::{Read, Write}, path::PathBuf, process::{Command, Stdio}, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}, thread, time::{Duration, Instant}};
 use std::os::windows::process::CommandExt;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder, menu::{Menu, MenuItem, PredefinedMenuItem}, tray::{TrayIconBuilder, TrayIconEvent, MouseButton}};
@@ -25,10 +25,10 @@ enum Probe { Ready, Other, Free }
 
 fn probe() -> Probe {
     let token = config_dir().and_then(|dir| fs::read_to_string(dir.join("control-token")).ok());
-    match shared::verify_engine_health(ENGINE, token.as_deref()) {
-        Ok(true) => Probe::Ready,
-        Ok(false) => Probe::Other,
-        Err(()) => Probe::Free,
+    match shared::connect_verified(ENGINE, token.as_deref().unwrap_or("").trim()) {
+        Ok(_) => Probe::Ready,
+        Err(shared::EngineConnectionError::Unverified) => Probe::Other,
+        Err(shared::EngineConnectionError::Unavailable) => Probe::Free,
     }
 }
 
@@ -59,18 +59,8 @@ fn start_engine() -> Result<(), Box<dyn std::error::Error>> {
 
 // The engine writes a fresh control token into the user's folder; only this user's tray can read it.
 fn shutdown_engine(stop_services: bool) {
-    let Some(token) = config_dir().and_then(|dir| fs::read_to_string(dir.join("control-token")).ok()) else { return; };
     let body = json!({ "stop_services": stop_services }).to_string();
-    let address: SocketAddr = ENGINE.parse().unwrap();
-    if let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) {
-        // Stopping every service can take a while, so wait for the answer before the window goes away.
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-        let request = format!("POST /api/engine/shutdown HTTP/1.1\r\nHost: {ENGINE}\r\nContent-Type: application/json\r\nX-StackPad-Control: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", token.trim(), body.len());
-        if stream.write_all(request.as_bytes()).is_ok() {
-            let mut reply = String::new();
-            let _ = stream.read_to_string(&mut reply);
-        }
-    }
+    let _ = engine_request("POST", "/api/engine/shutdown", &body, "", "", Duration::from_secs(120));
 }
 
 // A portable copy has no installer to run, so it only points to the download page.
@@ -93,19 +83,45 @@ fn refresh_popup(app: &AppHandle) {
     tray_usage::update(app, data, available);
 }
 
-fn desktop_get(path: &str) -> Option<Value> {
-    let token = fs::read_to_string(config_dir()?.join("control-token")).ok()?;
-    let address: SocketAddr = ENGINE.parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(15))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
-    let request = format!("GET {path} HTTP/1.0\r\nHost: {ENGINE}\r\nX-StackPad-Control: {}\r\nConnection: close\r\n\r\n", token.trim());
+fn engine_request(method: &str, path: &str, body: &str, session: &str, lang: &str, timeout: Duration) -> Option<(u16, String)> {
+    let key = fs::read_to_string(config_dir()?.join("control-token")).ok()?;
+    let mut stream = shared::connect_verified(ENGINE, key.trim()).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    let proof = shared::control_proof(key.trim(), method, path, body);
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: {ENGINE}\r\nX-StackPad-Control: {proof}\r\nX-StackPad-Session: {session}\r\nX-StackPad-Lang: {lang}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     stream.write_all(request.as_bytes()).ok()?;
     let mut reply = String::new();
-    stream.read_to_string(&mut reply).ok()?;
+    stream.take(1_048_576).read_to_string(&mut reply).ok()?;
     let (headers, body) = reply.split_once("\r\n\r\n")?;
-    if !headers.starts_with("HTTP/1.1 200 ") { return None; }
-    serde_json::from_str(body).ok()
+    let status = headers.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, body.to_owned()))
+}
+
+fn desktop_get(path: &str) -> Option<Value> {
+    let (status, body) = engine_request("GET", path, "", "", "", Duration::from_secs(15))?;
+    if status != 200 { return None; }
+    serde_json::from_str(&body).ok()
+}
+
+#[tauri::command]
+async fn desktop_request(
+    window: tauri::WebviewWindow, method: String, path: String, body: String, session: String, lang: String,
+) -> Result<Value, String> {
+    let allowed = matches!((method.as_str(), path.as_str()),
+        ("GET", "/api/auth/settings" | "/api/tailscale")
+        | ("POST", "/api/auth/desktop" | "/api/auth/desktop/claim" | "/api/tailscale/connect")
+        | ("PUT", "/api/auth/client"));
+    let is_main = window.label() == "main" && window.url().is_ok_and(|url|
+        url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(48731));
+    let valid_session = session.len() <= 128 && session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !allowed || !is_main || !valid_session || body.len() > 16_384 || !matches!(lang.as_str(), "ko" | "en") {
+        return Err("Invalid desktop request".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        engine_request(&method, &path, &body, &session, &lang, Duration::from_secs(75))
+            .map(|(status, body)| json!({ "status": status, "body": body }))
+            .ok_or_else(|| "Could not verify the StackPad engine".to_owned())
+    }).await.map_err(|error| error.to_string())?
 }
 
 fn open_in_browser(url: &str) {
@@ -160,12 +176,12 @@ fn watch_alerts(app: AppHandle) {
         loop {
             let res = (|| -> Result<(), Box<dyn std::error::Error>> {
                 let token = fs::read_to_string(config_dir().ok_or("no config dir")?.join("control-token"))?;
-                let address: SocketAddr = ENGINE.parse()?;
-                let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(1000))?;
+                let mut stream = shared::connect_verified(ENGINE, token.trim())
+                    .map_err(|_| std::io::Error::other("Could not verify the StackPad engine"))?;
                 stream.set_read_timeout(Some(Duration::from_secs(30)))?;
                 let request = format!(
                     "GET /api/events?topics=alert HTTP/1.1\r\nHost: {ENGINE}\r\nX-StackPad-Control: {}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n",
-                    token.trim()
+                    shared::control_proof(token.trim(), "GET", "/api/events?topics=alert", "")
                 );
                 stream.write_all(request.as_bytes())?;
                 let mut reader = std::io::BufReader::new(stream);
@@ -431,6 +447,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![desktop_request])
         .setup(|app| {
             if let Err(error) = start_engine() {
                 // Without the engine there is nothing to show, so explain and exit.
@@ -438,16 +455,11 @@ fn main() {
                 return Err(error);
             }
             let hidden = std::env::args().any(|arg| arg == "--hidden");
-            let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(format!("http://{ENGINE}").parse()?))
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(format!("http://{ENGINE}").parse()?))
                 // Let WebView2 deliver HTML drag/drop to pad and padset controls on Windows.
                 .disable_drag_drop_handler()
                 .title("StackPad").inner_size(WINDOW_WIDTH, WINDOW_HEIGHT).resizable(true).maximizable(false).visible(false).skip_taskbar(true);
-            if let Some(token) = fs::read_to_string(config_dir().map(|d| d.join("control-token")).unwrap_or_default()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                let quoted = serde_json::to_string(&token)?;
-                builder = builder.initialization_script(&format!(
-                    "if (location.origin === 'http://{ENGINE}') Object.defineProperty(window, '__STACKPAD_CONTROL__', {{ value: {quoted}, enumerable: false }});"
-                ));
-            }
+
             let window = builder.build()?;
             if !restore(&window)? { dock(&window, false)?; }
             if !hidden { window.show()?; }

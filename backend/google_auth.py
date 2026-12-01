@@ -193,6 +193,12 @@ class GoogleAuth:
             self.pairing = {'code': hashlib.sha256(code.encode()).hexdigest(), 'email': email, 'created': time.time()}
         return code, PAIRING_TTL
 
+    def revoke_pending(self, email):
+        with self.lock:
+            self.tickets = {key: ticket for key, ticket in self.tickets.items() if ticket['email'] != email}
+            if self.pairing and self.pairing['email'] == email:
+                self.pairing = None
+
     def claim_pairing(self, code):
         with self.lock:
             pairing = self.pairing

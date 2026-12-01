@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 import groups
+import tailscale
 from engine import Engine
 from groups import PadInput, automatic_local_url
 from main import create_app
@@ -112,6 +113,7 @@ class TailnetDomainTests(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.engine = Engine(Path(self.folder.name) / 'data')
+        self.serve = tailscale.ServeProcesses()
 
     def component(self, name='App', port=None, command='echo', health_url=''):
         return {'name': name, 'command': command, 'cwd': self.folder.name, 'port': port, 'health_url': health_url}
@@ -121,11 +123,11 @@ class TailnetDomainTests(unittest.TestCase):
 
     def sync(self, taken=()):
         served = []
-        def serve(host, ports):
+        def serve(host, ports, manager):
             served.append(sorted(ports))
             return set(ports) - set(taken)
         with patch('tailscale.host', return_value=self.HOST), patch('tailscale.serve_local_ports', serve):
-            return self.engine.sync_tailnet_domains(), served
+            return self.engine.sync_tailnet_domains(self.serve), served
 
     def test_tailnet_url_prefers_a_serve_component(self):
         serve = self.component('Tailscale', command='tailscale serve --https=49087 http://127.0.0.1:48087')
@@ -153,28 +155,28 @@ class TailnetDomainTests(unittest.TestCase):
         pad_id = self.save([self.component(port=8000)])
         self.assertEqual(self.sync(taken=[8000])[0], [])
         with patch('tailscale.host', return_value=None):
-            self.assertEqual(self.engine.sync_tailnet_domains(), [])
+            self.assertEqual(self.engine.sync_tailnet_domains(self.serve), [])
         self.assertEqual(self.engine.pad_links()[pad_id]['domain'], '')
 
     def test_unserves_stale_ports_when_pad_changes_or_is_deleted(self):
         pad_id = self.save([self.component(port=40001)])
         unserved = []
-        with patch('tailscale.host', return_value=self.HOST), \
-             patch('tailscale.serve_local_ports', side_effect=lambda h, p: set(p)), \
-             patch('tailscale.unserve_local_ports', side_effect=lambda h, p: unserved.append(sorted(p)) or list(p)):
-            self.engine.sync_tailnet_domains()
+        self.serve.start = lambda host, port, target: None
+        self.serve._stop = unserved.append
+        with patch('tailscale.host', return_value=self.HOST), patch('tailscale._run', return_value='{}'):
+            self.engine.sync_tailnet_domains(self.serve)
             self.assertEqual(unserved, [])
             # Changing port unserves the old port.
             pad_id = self.engine.save_pad(PadInput(name='Pad', slot=0, color='#3b82f6', components=[self.component(port=40002)]), pad_id)
-            self.engine.sync_tailnet_domains()
-            self.assertEqual(unserved, [[40001]])
+            self.engine.sync_tailnet_domains(self.serve)
+            self.assertEqual(unserved, [40001])
             # Switching to production unserves the new port.
             pad_id = self.engine.save_pad(PadInput(name='Pad', slot=0, color='#3b82f6', environment='production', components=[self.component(port=40002)]), pad_id)
-            self.engine.sync_tailnet_domains()
-            self.assertEqual(unserved, [[40001], [40002]])
+            self.engine.sync_tailnet_domains(self.serve)
+            self.assertEqual(unserved, [40001, 40002])
             # Re-enable dev and then delete pad.
             pad_id = self.engine.save_pad(PadInput(name='Pad', slot=0, color='#3b82f6', environment='development', components=[self.component(port=40003)]), pad_id)
-            self.engine.sync_tailnet_domains()
+            self.engine.sync_tailnet_domains(self.serve)
             self.engine.delete_pad(pad_id)
-            self.engine.sync_tailnet_domains()
-            self.assertEqual(unserved, [[40001], [40002], [40003]])
+            self.engine.sync_tailnet_domains(self.serve)
+            self.assertEqual(unserved, [40001, 40002, 40003])

@@ -45,14 +45,21 @@ function lastCommand(last) {
 const colors = ['#ef4444', '#da9281', '#f97316', '#be9537', '#e6d3a8', '#facc15', '#daf797', '#22c55e', '#97f7da', '#25bfd0', '#3b82f6', '#a8bbe6', '#a855f7', '#ef3994', '#eea0c7', '#f5f5f4'];
 const colorNames = [t('레드'), t('살몬'), t('오렌지'), t('머스터드'), t('베이지'), t('옐로'), t('라임'), t('그린'), t('민트'), t('청록'), t('블루'), t('하늘'), t('퍼플'), t('마젠타'), t('핑크'), t('화이트')];
 
-function desktopHeaders() {
-  return window.__TAURI_INTERNALS__ && window.__STACKPAD_CONTROL__ ? { 'X-StackPad-Control': window.__STACKPAD_CONTROL__ } : {};
-}
+const desktopRoutes = new Set(['/auth/settings', '/auth/client', '/auth/desktop', '/auth/desktop/claim', '/tailscale', '/tailscale/connect']);
 
 async function api(path, options = {}) {
   let response;
   try {
-    response = await fetch(`${serverOrigin()}/api${path}`, { credentials: 'same-origin', ...options, headers: { 'Content-Type': 'application/json', 'X-StackPad-Lang': locale, ...sessionHeaders(), ...desktopHeaders(), ...await nativeHeaders(), ...options.headers } });
+    const desktop = window.__TAURI_INTERNALS__;
+    if (desktop?.invoke && desktopRoutes.has(path)) {
+      const { status, body } = await desktop.invoke('desktop_request', {
+        method: options.method || 'GET', path: `/api${path}`, body: options.body || '',
+        session: Object.values(sessionHeaders())[0] || '', lang: locale,
+      });
+      response = new Response(body, { status });
+    } else {
+      response = await fetch(`${serverOrigin()}/api${path}`, { credentials: 'same-origin', ...options, headers: { 'Content-Type': 'application/json', 'X-StackPad-Lang': locale, ...sessionHeaders(), ...await nativeHeaders(), ...options.headers } });
+    }
   } catch {
     throw new Error(navigator.onLine ? t('관리 엔진과 연결을 확인해 주세요.') : t('네트워크 연결 후 다시 시도해 주세요.'));
   }

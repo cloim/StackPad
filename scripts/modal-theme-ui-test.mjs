@@ -7,7 +7,9 @@ const browser = await chromium.launch({ headless: true });
 let page, padId;
 try {
   page = await browser.newPage({ locale: 'ko-KR' });
-  await page.context().addCookies([{ name: 'stackpad_session', value: 'stackpad-ui-test-session', url: base }]);
+  await page.context().addInitScript(({ origin, value }) => {
+    if (location.origin === origin && !localStorage.getItem('stackpad_session')) localStorage.setItem('stackpad_session', value);
+  }, { origin: new URL(base).origin, value: 'stackpad-ui-test-session' });
   await page.goto(base);
   const response = await page.request.post(`${base}/api/pads`, {
     headers: { Origin: base },

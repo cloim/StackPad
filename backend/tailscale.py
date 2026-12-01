@@ -1,10 +1,13 @@
 """Expose the engine to the user's tailnet with `tailscale serve`, leaving other serve entries untouched."""
+import ctypes
 import json
 import os
 import re
 import shutil
 import subprocess
 import threading
+import time
+from ctypes import wintypes
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -35,6 +38,103 @@ def _run(*arguments, timeout=20):
     return result.stdout
 
 
+class _JobLimits(ctypes.Structure):
+    _fields_ = [
+        ('process_time', ctypes.c_longlong), ('job_time', ctypes.c_longlong),
+        ('flags', wintypes.DWORD), ('min_working_set', ctypes.c_size_t), ('max_working_set', ctypes.c_size_t),
+        ('active_processes', wintypes.DWORD), ('affinity', ctypes.c_size_t),
+        ('priority', wintypes.DWORD), ('scheduling', wintypes.DWORD),
+    ]
+
+
+class _ExtendedJobLimits(ctypes.Structure):
+    _fields_ = [
+        ('basic', _JobLimits), ('io_counters', ctypes.c_ulonglong * 6),
+        ('process_memory', ctypes.c_size_t), ('job_memory', ctypes.c_size_t),
+        ('peak_process_memory', ctypes.c_size_t), ('peak_job_memory', ctypes.c_size_t),
+    ]
+
+
+class ServeProcesses:
+    """Own foreground Serve sessions, including when Windows terminates the engine."""
+
+    def __init__(self):
+        self.processes = {}
+        self.pad_ports = set()
+        self.closed = False
+        self.job = None
+
+    def _windows_job(self):
+        if self.job is None:
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+            kernel.CreateJobObjectW.restype = wintypes.HANDLE
+            kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+            kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+            kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+            job = kernel.CreateJobObjectW(None, None)
+            if not job:
+                raise ctypes.WinError(ctypes.get_last_error())
+            limits = _ExtendedJobLimits()
+            limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                error = ctypes.WinError(ctypes.get_last_error())
+                kernel.CloseHandle(job)
+                raise error
+            self.job = kernel, job
+        return self.job
+
+    def start(self, name, port, target):
+        # The caller holds _serve_lock for the configuration check and process start.
+        if self.closed:
+            raise RuntimeError('Tailscale 연결이 종료되었습니다.')
+        try:
+            binary = executable()
+            if not binary:
+                raise RuntimeError('Tailscale을 설치해 주세요.')
+            job = self._windows_job() if os.name == 'nt' else None
+            previous = self.processes.get(port)
+            if previous is not None:
+                self._stop(port)
+            process = subprocess.Popen(
+                [binary, 'serve', f'--https={port}', f'http://127.0.0.1:{target}'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+            self.processes[port] = process
+            if job and not job[0].AssignProcessToJobObject(job[1], int(process._handle)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            deadline = time.monotonic() + 15
+            while process.poll() is None and time.monotonic() < deadline:
+                state = json.loads(_run('serve', 'status', '--json', timeout=3) or '{}')
+                if any(saved_serve(entry, name, port, target) == 'engine'
+                       for entry in (state.get('Foreground') or {}).values()):
+                    return
+                time.sleep(0.1)
+            raise RuntimeError('Tailscale 연결을 시작하지 못했습니다.')
+        except (OSError, ValueError, RuntimeError):
+            self._stop(port)
+            raise
+
+    def _stop(self, port):
+        process = self.processes.pop(port, None)
+        if process is not None and process.poll() is None:
+            process.kill()
+
+    def close(self):
+        with _serve_lock:
+            self.closed = True
+            if self.job:
+                kernel, job = self.job
+                kernel.CloseHandle(job)
+                self.job = None
+                self.processes.clear()
+            else:
+                for port in list(self.processes):
+                    self._stop(port)
+            self.pad_ports.clear()
+
+
 def _external_url(host, port):
     return f'https://{host}' if port == 443 else f'https://{host}:{port}'
 
@@ -46,10 +146,12 @@ def _engine_targets(engine_port):
 def find_serve(serve, host, engine_port):
     """Return the existing serve URL that proxies to the engine, and the HTTPS ports already taken."""
     targets = _engine_targets(engine_port)
-    used = {int(port) for port in (serve.get('TCP') or {})}
-    for address, web in (serve.get('Web') or {}).items():
+    entries, tcp = _all_web(serve)
+    used = {int(port) for port in tcp}
+    for address, web in entries.items():
         name, _, port = address.rpartition(':')
         handler = (web.get('Handlers') or {}).get('/') or {}
+        used.add(int(port))
         if name == host and handler.get('Proxy', '').rstrip('/') in targets:
             return _external_url(host, int(port)), used
     return None, used
@@ -57,14 +159,15 @@ def find_serve(serve, host, engine_port):
 
 def saved_serve(serve, host, port, engine_port):
     """'engine' when host:port already proxies to the engine, 'other' when something else holds that port, else None."""
-    web = (serve.get('Web') or {}).get(f'{host}:{port}')
+    entries, tcp = _all_web(serve)
+    web = entries.get(f'{host}:{port}')
     if web is not None:
         handler = (web.get('Handlers') or {}).get('/') or {}
         return 'engine' if handler.get('Proxy', '').rstrip('/') in _engine_targets(engine_port) else 'other'
-    return 'other' if str(port) in (serve.get('TCP') or {}) else None
+    return 'other' if str(port) in tcp else None
 
 
-def restore(engine_port, saved_url):
+def restore(engine_port, saved_url, serve):
     """Put the saved external address back on `tailscale serve` when it is missing, e.g. after Tailscale was reinstalled.
 
     Paired phones remember this exact address, so it is restored as is rather than moved to another port.
@@ -88,7 +191,7 @@ def restore(engine_port, saved_url):
             return False
         if current == 'other':
             raise RuntimeError('저장된 외부 주소의 포트를 다른 Tailscale 서비스가 쓰고 있습니다.')
-        _run('serve', '--bg', f'--https={port}', f'http://127.0.0.1:{engine_port}', timeout=60)
+        serve.start(host, port, engine_port)
         return True
 
 
@@ -104,12 +207,12 @@ def status(engine_port):
     return {'installed': True, 'running': running, 'host': host, 'url': url}
 
 
-def connect(engine_port):
+def connect(engine_port, serve):
     with _serve_lock:
-        return _connect(engine_port)
+        return _connect(engine_port, serve)
 
 
-def _connect(engine_port):
+def _connect(engine_port, serve):
     current = status(engine_port)
     if not current['installed']:
         raise RuntimeError('Tailscale을 설치해 주세요.')
@@ -121,7 +224,7 @@ def _connect(engine_port):
     port = next((port for port in PREFERRED_PORTS if port not in used), None)
     if port is None:
         raise RuntimeError('비어 있는 Tailscale HTTPS 포트를 찾지 못했습니다.')
-    _run('serve', '--bg', f'--https={port}', f'http://127.0.0.1:{engine_port}', timeout=60)
+    serve.start(current['host'], port, engine_port)
     return _external_url(current['host'], port)
 
 
@@ -184,15 +287,18 @@ def _all_web(serve):
     return web, tcp
 
 
-def serve_local_ports(name, ports):
-    """Proxy https://<name>:<port> to the same local port for each port, adding the missing background entries.
-
-    Returns the ports that now reach their local server; a port another service holds is left out.
-    """
+def serve_local_ports(name, ports, serve):
+    """Keep this engine's pad sessions in sync and leave existing Serve entries alone."""
     with _serve_lock:
+        if serve.closed:
+            return set()
+        ports = set(ports)
+        for port in serve.pad_ports - ports:
+            serve._stop(port)
+        serve.pad_ports.intersection_update(ports)
         web, tcp = _all_web(json.loads(_run('serve', 'status', '--json') or '{}'))
         ready = set()
-        for port in sorted(set(ports)):
+        for port in sorted(ports):
             entry = web.get(f'{name}:{port}')
             if entry is not None:
                 target = ((entry.get('Handlers') or {}).get('/') or {}).get('Proxy', '').rstrip('/')
@@ -201,28 +307,10 @@ def serve_local_ports(name, ports):
                 continue
             if str(port) in tcp:
                 continue
-            _run('serve', '--bg', f'--https={port}', f'http://127.0.0.1:{port}', timeout=60)
+            serve.start(name, port, port)
+            serve.pad_ports.add(port)
             ready.add(port)
         return ready
-
-
-def unserve_local_ports(name, ports):
-    """Remove background serve entries that StackPad created for ports no longer served."""
-    ports = sorted(set(ports))
-    if not ports or not executable():
-        return []
-    with _serve_lock:
-        web, _ = _all_web(json.loads(_run('serve', 'status', '--json') or '{}'))
-        removed = []
-        for port in ports:
-            entry = web.get(f'{name}:{port}')
-            if entry is None:
-                continue
-            target = ((entry.get('Handlers') or {}).get('/') or {}).get('Proxy', '').rstrip('/')
-            if target in _engine_targets(port):
-                _run('serve', f'--https={port}', 'off', timeout=60)
-                removed.append(port)
-        return removed
 
 
 def same_origin(url, scheme, host):

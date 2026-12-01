@@ -9,6 +9,7 @@ SESSION_TTL = 30 * 24 * 60 * 60
 # Paired phones stay signed in until the owner disconnects them.
 DEVICE_TTL = 365 * 24 * 60 * 60
 MAX_SESSIONS = 200
+SESSION_FORMAT = 2
 
 
 def _digest(credential):
@@ -18,6 +19,7 @@ def _digest(credential):
 def _valid(key, record):
     return (isinstance(key, str) and len(key) == 64 and all(char in '0123456789abcdef' for char in key)
             and isinstance(record, dict) and isinstance(record.get('expires'), (int, float)) and record['expires'] > time.time()
+            and record.get('format') == SESSION_FORMAT
             and isinstance(record.get('email'), str) and record.get('kind') in ('browser', 'device'))
 
 
@@ -29,7 +31,7 @@ class SessionStore:
             records = json.loads(self.path.read_text('utf-8')) if self.path.exists() else {}
             if not isinstance(records, dict):
                 raise ValueError('Invalid session records')
-            # Records without an account belong to the former password login and are dropped.
+            # Earlier engines used these same credentials in cookies shared by all ports.
             self.records = {key: record for key, record in records.items() if _valid(key, record)}
         except (ValueError, OSError):
             self.records = {}
@@ -54,7 +56,7 @@ class SessionStore:
                 for _, key in browsers[:len(self.records) - MAX_SESSIONS + 1]:
                     self.records.pop(key)
             self.records[_digest(credential)] = {'expires': now + (DEVICE_TTL if kind == 'device' else SESSION_TTL), 'email': email,
-                                                 'kind': kind, 'name': name, 'created': now}
+                                                 'kind': kind, 'name': name, 'created': now, 'format': SESSION_FORMAT}
             self.save()
 
     def get(self, credential):

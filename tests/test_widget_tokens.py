@@ -78,6 +78,17 @@ class WidgetTokenTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in tokens.records], [self.token_id])
         self.assertNotIn('Former app', path.read_text('utf-8'))
 
+    def test_widget_credentials_without_a_recoverable_owner_are_dropped(self):
+        issued = self.token
+        path = Path(self.data) / 'widget-tokens.json'
+        rows = json.loads(path.read_text('utf-8'))
+        rows[-1].pop('email')
+        rows[-1]['device'] = None
+        path.write_text(json.dumps(rows), 'utf-8')
+        app = create_app(Path(self.data), Path(self.data))
+        client = TestClient(app, base_url='http://127.0.0.1:48731')
+        self.assertEqual(client.get('/api/widget/usage', headers={'Authorization': 'Bearer ' + issued}).status_code, 401)
+
     def test_only_token_hash_is_stored(self):
         content = (self.data / 'widget-tokens.json').read_text('utf-8')
         self.assertNotIn(self.token, content)

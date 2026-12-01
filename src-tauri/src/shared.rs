@@ -1,5 +1,5 @@
 // Shared by the desktop app and the stackpad-cli console companion.
-use std::{io::{Read, Write}, net::{SocketAddr, TcpStream, ToSocketAddrs}, path::PathBuf, sync::atomic::{AtomicU64, Ordering}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{io::{BufRead, BufReader, Read, Write}, net::{SocketAddr, TcpStream, ToSocketAddrs}, path::PathBuf, sync::atomic::{AtomicU64, Ordering}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use serde_json::Value;
 
 pub const ENGINE: &str = "127.0.0.1:48731";
@@ -88,22 +88,49 @@ pub fn fresh_nonce() -> String {
 }
 
 /// Returns Ok(true) only if the listener proves it holds the user's control token.
-pub fn verify_engine_health(address: &str, token: Option<&str>) -> Result<bool, ()> {
-    let target: SocketAddr = address.to_socket_addrs().ok().and_then(|mut it| it.next()).ok_or(())?;
-    let mut stream = TcpStream::connect_timeout(&target, Duration::from_millis(300)).map_err(|_| ())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else { return Ok(false); };
+pub enum EngineConnectionError { Unavailable, Unverified }
+
+pub fn control_proof(key: &str, method: &str, target: &str, body: &str) -> String {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let nonce = fresh_nonce();
-    let req = format!("GET /api/health?nonce={nonce} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() { return Ok(false); }
-    let mut reply = String::new();
-    let _ = stream.read_to_string(&mut reply);
-    let Some((headers, body)) = reply.split_once("\r\n\r\n") else { return Ok(false); };
-    if !headers.starts_with("HTTP/1.1 200") { return Ok(false); }
-    let Ok(parsed) = serde_json::from_str::<Value>(body) else { return Ok(false); };
-    if parsed["app"].as_str() != Some("stackpad") { return Ok(false); }
-    let expected = hmac_sha256_hex(token.as_bytes(), nonce.as_bytes());
-    Ok(parsed["proof"].as_str().map(|p| constant_time_eq(p, &expected)).unwrap_or(false))
+    let message = format!("stackpad-control-v1\n{stamp}\n{nonce}\n{method}\n{target}\n{body}");
+    let digest = hmac_sha256_hex(key.as_bytes(), message.as_bytes());
+    format!("{stamp}:{nonce}:{digest}")
+}
+
+pub fn connect_verified(address: &str, key: &str) -> Result<TcpStream, EngineConnectionError> {
+    use EngineConnectionError::{Unavailable, Unverified};
+    let target: SocketAddr = address.to_socket_addrs().map_err(|_| Unavailable)?
+        .find(|entry| entry.ip().is_loopback()).ok_or(Unavailable)?;
+    let mut stream = TcpStream::connect_timeout(&target, Duration::from_millis(800)).map_err(|_| Unavailable)?;
+    if key.is_empty() { return Err(Unverified); }
+    stream.set_read_timeout(Some(Duration::from_secs(2))).map_err(|_| Unverified)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|_| Unverified)?;
+    let nonce = fresh_nonce();
+    let request = format!("GET /api/health?nonce={nonce} HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\n\r\n");
+    stream.write_all(request.as_bytes()).map_err(|_| Unverified)?;
+    let mut reply = BufReader::new((&mut stream).take(8192));
+    let mut line = String::new();
+    reply.read_line(&mut line).map_err(|_| Unverified)?;
+    if !line.starts_with("HTTP/1.1 200 ") { return Err(Unverified); }
+    let mut length = None;
+    loop {
+        line.clear();
+        if reply.read_line(&mut line).map_err(|_| Unverified)? == 0 { return Err(Unverified); }
+        if line == "\r\n" { break; }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") { length = value.trim().parse::<usize>().ok(); }
+        }
+    }
+    let mut body = vec![0; length.filter(|n| *n <= 4096).ok_or(Unverified)?];
+    reply.read_exact(&mut body).map_err(|_| Unverified)?;
+    let data: Value = serde_json::from_slice(&body).map_err(|_| Unverified)?;
+    let expected = hmac_sha256_hex(key.as_bytes(), format!("stackpad-health-v1\n{nonce}").as_bytes());
+    if data["app"].as_str() != Some("stackpad") ||
+        !data["proof"].as_str().is_some_and(|proof| constant_time_eq(proof, &expected)) {
+        return Err(Unverified);
+    }
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -129,7 +156,7 @@ mod tests {
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             let _ = sock.write_all(resp.as_bytes());
         });
-        assert_eq!(verify_engine_health(&addr, Some("secret-token")), Ok(false));
+        assert!(connect_verified(&addr, "secret-token").is_err());
         handle.join().unwrap();
     }
 
@@ -143,12 +170,12 @@ mod tests {
             let n = sock.read(&mut buf).unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
             let nonce = req.split("nonce=").nth(1).unwrap().split_whitespace().next().unwrap();
-            let proof = hmac_sha256_hex(b"secret-token", nonce.as_bytes());
+            let proof = hmac_sha256_hex(b"secret-token", format!("stackpad-health-v1\n{nonce}").as_bytes());
             let body = format!(r#"{{"app":"stackpad","version":"1.0.0","proof":"{proof}"}}"#);
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             let _ = sock.write_all(resp.as_bytes());
         });
-        assert_eq!(verify_engine_health(&addr, Some("secret-token")), Ok(true));
+        assert!(connect_verified(&addr, "secret-token").is_ok());
         handle.join().unwrap();
     }
 }

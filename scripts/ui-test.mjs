@@ -24,7 +24,9 @@ try {
   await page.goto(base);
   await expect(page.getByRole('button', { name: 'Google로 로그인' })).toBeVisible();
   await page.screenshot({ path: path.join(screenshots, 'login-desktop.png') });
-  await context.addCookies([{ name: 'stackpad_session', value: session, url: base }]);
+  await context.addInitScript(({ origin, value }) => {
+    if (location.origin === origin && !localStorage.getItem('stackpad_session')) localStorage.setItem('stackpad_session', value);
+  }, { origin: new URL(base).origin, value: session });
   await page.reload();
   await expect(page.getByRole('main', { name: '서비스 패드' })).toBeVisible();
   await expect(page.getByRole('button', { name: '패드 1 서비스 등록', exact: true })).toBeVisible();

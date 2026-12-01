@@ -19,7 +19,9 @@ async function dragTo(page, source, target) {
   await page.mouse.up();
 }
 try {
-  await page.context().addCookies([{ name: 'stackpad_session', value: session, url: base }]);
+  await page.context().addInitScript(({ origin, value }) => {
+    if (location.origin === origin && !localStorage.getItem('stackpad_session')) localStorage.setItem('stackpad_session', value);
+  }, { origin: new URL(base).origin, value: session });
   await page.goto(base);
   await expect(page.getByRole('tab', { name: '기본', exact: true })).toBeVisible();
   await expect(page.locator('[data-pads]>*')).toHaveCount(16);

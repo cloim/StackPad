@@ -7,6 +7,7 @@ import html
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -20,6 +21,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from starlette.datastructures import MutableHeaders
+from starlette.requests import ClientDisconnect
 from urllib.parse import urlencode
 import httpx
 from pydantic import BaseModel, Field
@@ -35,7 +37,7 @@ from scenes import SceneInput
 from schedules import ScheduleInput
 from folder_picker import select_folder
 from storage_location import StorageLocation, resolve_data_dir
-from session_store import SessionStore, SESSION_TTL, DEVICE_TTL
+from session_store import SessionStore
 from google_auth import GoogleAuth, CALLBACK_PATH, FLOW_TTL
 import tailscale
 from widget_tokens import WidgetTokens
@@ -53,14 +55,16 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     system_metrics = SystemMetrics()
     sessions = SessionStore(data_dir)
     google = GoogleAuth(engine)
-    widget_tokens = WidgetTokens(lambda: engine.data_dir)
-    storage_location = StorageLocation(engine, sessions, location_file or Path(data_dir) / 'storage-location.json')
+    widget_tokens = WidgetTokens(lambda: engine.data_dir, lambda email: not google.owner or email in google.accounts())
+    storage_location = StorageLocation(engine, sessions, location_file or Path(data_dir) / 'storage-location.json', widget_tokens)
     engine.bootstrap_dir = storage_location.pointer.parent
     attempts = defaultdict(deque)
     SESSION_COOKIE, STATE_COOKIE, SESSION_HEADER = 'stackpad_session', 'stackpad_oauth', 'x-stackpad-session'
     HANDOFF_TTL = 60
     handoff_codes = {}
     auth_lock = threading.RLock()
+    serve = tailscale.ServeProcesses()
+    used_control_proofs = {}
     lookup_session = session_lookup or sessions.get
 
     @contextlib.asynccontextmanager
@@ -89,13 +93,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         yield
         engine.closed.set()
         engine.wake.set()
-        if engine_port:
-            try:
-                host = tailscale.host()
-                if host:
-                    tailscale.unserve_local_ports(host, engine.config.get('tailscale_served_ports', []))
-            except Exception:
-                pass
+        serve.close()
         system_metrics.close()
 
     def watch_tailscale():
@@ -103,7 +101,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         reported = None
         while True:
             try:
-                if tailscale.restore(engine_port, google.external_url):
+                if tailscale.restore(engine_port, google.external_url, serve):
                     logging.warning('Restored tailscale serve for %s', google.external_url)
                 reported = None
             except Exception as error:
@@ -116,7 +114,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
     def sync_tailnet_domains():
         try:
-            engine.sync_tailnet_domains()
+            engine.sync_tailnet_domains(serve)
         except Exception as error:
             logging.warning('Tailscale pad address check failed: %s', error)
 
@@ -141,17 +139,75 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                 return await self.app(scope, receive, send)
 
             request = Request(scope, receive)
+            path = scope.get('path', '')
+            lang = request_lang(request.headers)
+            # Enforce the byte limit before FastAPI buffers or decodes the body.
+            body_limit = 4096 if path in ('/api/pairing/claim', '/api/auth/exchange') else 8 * 1024 * 1024
+            body_error = translate('요청 본문이 너무 큽니다.', lang)
+            declared = request.headers.get('content-length', '')
+            if declared.isascii() and declared.isdecimal() and (len(declared) > 8 or int(declared) > body_limit):
+                return await JSONResponse({'detail': body_error}, status_code=413)(scope, receive, send)
+            received = 0
+
+            async def bounded_receive():
+                nonlocal received
+                message = await receive()
+                if message['type'] == 'http.request':
+                    received += len(message.get('body', b''))
+                    if received > body_limit:
+                        raise HTTPException(413, '요청 본문이 너무 큽니다.')
+                return message
+
+            next_message = bounded_receive
+            proof = request.headers.get('x-stackpad-control', '')
+            parts = re.fullmatch(r'([0-9]{1,12}):([a-f0-9-]{1,128}):([a-f0-9]{64})', proof)
+            if control_token and parts and is_local(request):
+                try:
+                    body = await Request(scope, bounded_receive).body()
+                except HTTPException as error:
+                    return await JSONResponse({'detail': body_error}, status_code=error.status_code)(scope, receive, send)
+                except ClientDisconnect:
+                    return
+                stamp, nonce, digest = parts.groups()
+                target = scope.get('raw_path', path.encode('utf-8'))
+                if scope.get('query_string'):
+                    target += b'?' + scope['query_string']
+                message = b'\n'.join((b'stackpad-control-v1', stamp.encode('ascii'), nonce.encode('ascii'),
+                                      request.method.encode('ascii'), target, body))
+                if abs(time.time() - int(stamp)) <= 30 and hmac.compare_digest(
+                    hmac.new(control_token.encode('utf-8'), message, hashlib.sha256).hexdigest(), digest
+                ):
+                    with auth_lock:
+                        now = time.monotonic()
+                        expired = [key for key, deadline in used_control_proofs.items() if deadline < now]
+                        for key in expired:
+                            del used_control_proofs[key]
+                        if nonce not in used_control_proofs:
+                            used_control_proofs[nonce] = now + 61
+                            request.state.desktop_control = True
+
+                replayed = False
+                async def receive_after_proof():
+                    nonlocal replayed
+                    if replayed:
+                        return await bounded_receive()
+                    replayed = True
+                    return {'type': 'http.request', 'body': body, 'more_body': False}
+
+                next_message = receive_after_proof
+
             if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
                 origin = request.headers.get('origin', '')
                 expected = f"{request.url.scheme}://{request.headers.get('host', '')}"
                 native_app = not origin and request.headers.get('x-stackpad-client') == 'android'
-                desktop_tray = bool(control_token) and secrets.compare_digest(request.headers.get('x-stackpad-control', ''), control_token)
+                desktop_tray = has_control_token(request)
                 if origin != expected and not native_app and not desktop_tray:
                     resp = JSONResponse({'detail': translate('같은 앱 화면에서 요청해 주세요.', request_lang(request.headers))}, status_code=403)
                     return await resp(scope, receive, send)
 
             is_events = scope.get('path') == '/api/events'
-            lang = request_lang(request.headers)
+            connects = "'self' http://ipc.localhost" if is_local(request) else "'self'"
+            policy = f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src {connects}; frame-ancestors 'none'"
 
             if is_events:
                 async def send_wrapper(message):
@@ -159,11 +215,11 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                         headers = MutableHeaders(scope=message)
                         headers['x-content-type-options'] = 'nosniff'
                         headers['referrer-policy'] = 'no-referrer'
-                        headers['content-security-policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+                        headers['content-security-policy'] = policy
                         headers['cache-control'] = 'no-cache'
                         headers['x-accel-buffering'] = 'no'
                     await send(message)
-                return await self.app(scope, receive, send_wrapper)
+                return await self.app(scope, next_message, send_wrapper)
 
             response_status = 200
             response_headers = None
@@ -177,7 +233,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                     response_headers = MutableHeaders(scope=message)
                     response_headers['x-content-type-options'] = 'nosniff'
                     response_headers['referrer-policy'] = 'no-referrer'
-                    response_headers['content-security-policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+                    response_headers['content-security-policy'] = policy
                     response_headers['cache-control'] = 'no-store' if scope.get('path', '').startswith('/api') else 'no-cache'
                 elif message['type'] == 'http.response.body':
                     content_type = response_headers.get('content-type', '') if response_headers else ''
@@ -199,7 +255,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                             await send({'type': 'http.response.start', 'status': response_status, 'headers': response_headers.raw})
                         await send(message)
 
-            await self.app(scope, receive, send_wrapper)
+            await self.app(scope, next_message, send_wrapper)
 
     app.add_middleware(GuardsMiddleware)
 
@@ -209,10 +265,16 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         app.add_exception_handler(exception_type, handler)
 
     def session_credential(request):
-        return request.headers.get(SESSION_HEADER) or request.cookies.get(SESSION_COOKIE)
+        return request.headers.get(SESSION_HEADER)
+
+    def current_record(credential):
+        record = lookup_session(credential)
+        if record and (not google.owner or record['email'] in google.accounts()):
+            return record
+        return None
 
     def current_session(request):
-        return lookup_session(session_credential(request))
+        return current_record(session_credential(request))
 
     def authenticated(request: Request):
         record = current_session(request)
@@ -229,7 +291,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                 and not request.headers.get('x-forwarded-for') and not tailscale.same_origin(google.external_url, request.url.scheme, request.headers.get('host')))
 
     def has_control_token(request):
-        return bool(control_token) and secrets.compare_digest(request.headers.get('x-stackpad-control', ''), control_token)
+        return getattr(request.state, 'desktop_control', False)
 
     def local_only(request: Request):
         if not is_local(request):
@@ -306,10 +368,10 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         return HTMLResponse(page, status_code=status_code)
 
     @app.get('/api/health')
-    def health(nonce: str = ''):
+    def health(request: Request, nonce: str = ''):
         body = {'app': 'stackpad', 'version': VERSION}
-        if control_token and nonce and len(nonce) <= 128:
-            body['proof'] = hmac.new(control_token.encode('utf-8'), nonce.encode('utf-8'), hashlib.sha256).hexdigest()
+        if control_token and is_local(request) and re.fullmatch(r'[a-zA-Z0-9-]{1,128}', nonce):
+            body['proof'] = hmac.new(control_token.encode('utf-8'), b'stackpad-health-v1\n' + nonce.encode('ascii'), hashlib.sha256).hexdigest()
         return body
 
     def touches_remote(pad_id):
@@ -364,14 +426,18 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
             email, flow = google.finish(state, code)
             if flow['local'] != is_local(request):
                 raise ValueError('로그인을 시작한 주소에서 다시 로그인해 주세요.')
-            google.admit(email, flow['local'])
         except (ValueError, PermissionError, httpx.HTTPError) as problem:
             return fail(str(problem) if not isinstance(problem, httpx.HTTPError) else 'Google에 연결하지 못했습니다. 네트워크를 확인해 주세요.')
-        if flow['ticket']:
-            google.complete_ticket(flow['ticket'], email)
-            response = message_page(request, '로그인을 마쳤어요', 'StackPad 앱으로 돌아가 주세요. 이 창은 닫아도 됩니다.')
-        else:
-            response = session_response(request, email, redirect='/')
+        with auth_lock:
+            try:
+                google.admit(email, flow['local'])
+            except (ValueError, PermissionError) as problem:
+                return fail(str(problem))
+            if flow['ticket']:
+                google.complete_ticket(flow['ticket'], email)
+                response = message_page(request, '로그인을 마쳤어요', 'StackPad 앱으로 돌아가 주세요. 이 창은 닫아도 됩니다.')
+            else:
+                response = session_response(request, email, redirect='/')
         response.delete_cookie(STATE_COOKIE, path=CALLBACK_PATH)
         return response
 
@@ -389,10 +455,13 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
     @app.post('/api/auth/desktop/claim', dependencies=[Depends(desktop_control)])
     def desktop_claim(values: DesktopClaim, request: Request):
-        email = google.claim_ticket(values.ticket, values.secret)
-        if email is None:
-            return {'pending': True}
-        return session_response(request, email, body={'pending': False})
+        with auth_lock:
+            email = google.claim_ticket(values.ticket, values.secret)
+            if email is None:
+                return {'pending': True}
+            if email not in google.accounts():
+                raise HTTPException(403, '로그인 시간이 지났습니다. 다시 로그인해 주세요.')
+            return session_response(request, email, body={'pending': False})
 
     class SessionExchange(BaseModel):
         code: str = Field(min_length=1, max_length=128)
@@ -403,8 +472,8 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         now = time.time()
         with auth_lock:
             entry = handoff_codes.pop(values.code, None)
-        if not entry or now - entry[1] >= HANDOFF_TTL:
-            raise HTTPException(403, '로그인 시간이 지났습니다. 다시 로그인해 주세요.')
+            if not entry or now - entry[1] >= HANDOFF_TTL or not current_record(entry[0]):
+                raise HTTPException(403, '로그인 시간이 지났습니다. 다시 로그인해 주세요.')
         response = JSONResponse({'session': entry[0]})
         response.delete_cookie(SESSION_COOKIE, path='/api')
         response.delete_cookie(SESSION_COOKIE, path='/')
@@ -412,11 +481,12 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
     @app.post('/api/logout')
     def logout(request: Request):
-        credential = session_credential(request)
-        device = sessions.device_id(credential)
-        sessions.pop(credential)
-        if device:
-            widget_tokens.revoke_device(device)
+        with auth_lock:
+            credential = session_credential(request)
+            device = sessions.device_id(credential)
+            sessions.pop(credential)
+            if device:
+                widget_tokens.revoke_device(device)
         response = JSONResponse({'ok': True})
         response.delete_cookie(SESSION_COOKIE, path='/api')
         response.delete_cookie(SESSION_COOKIE, path='/')
@@ -443,15 +513,18 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
     @app.post('/api/auth/accounts', dependencies=[Depends(local_only), Depends(authenticated)])
     def add_account(values: Account):
-        return {'email': google.add_account(values.email)}
+        with auth_lock:
+            return {'email': google.add_account(values.email)}
 
     @app.delete('/api/auth/accounts/{email}', dependencies=[Depends(local_only), Depends(authenticated)])
     def remove_account(email: str):
-        removed = google.remove_account(email)
-        revoked_devices = sessions.revoke_email(removed)
-        widget_tokens.revoke_email(removed)
-        for device_id in revoked_devices:
-            widget_tokens.revoke_device(device_id)
+        with auth_lock:
+            removed = google.remove_account(email)
+            google.revoke_pending(removed)
+            revoked_devices = sessions.revoke_email(removed)
+            widget_tokens.revoke_email(removed)
+            for device_id in revoked_devices:
+                widget_tokens.revoke_device(device_id)
         return {'ok': True}
 
     @app.get('/api/tailscale', dependencies=[Depends(setup_access)])
@@ -460,7 +533,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
     @app.post('/api/tailscale/connect', dependencies=[Depends(setup_access)])
     def tailscale_connect(request: Request):
-        url = tailscale.connect(request.url.port or 80)
+        url = tailscale.connect(engine_port or request.url.port or 80, serve)
         google.save_external_url(url)
         return {'url': url}
 
@@ -470,7 +543,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
             raise HTTPException(409, '먼저 Tailscale로 외부 주소를 연결해 주세요.')
         # A QR code is only worth showing when the phone can reach the address inside it.
         try:
-            tailscale.restore(engine_port or request.url.port or 80, google.external_url)
+            tailscale.restore(engine_port or request.url.port or 80, google.external_url, serve)
         except RuntimeError as problem:
             raise HTTPException(409, str(problem)) from None
         code, ttl = google.create_pairing(session['email'])
@@ -484,11 +557,12 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     @app.post('/api/pairing/claim')
     def claim_pairing(values: PairingClaim, request: Request):
         limit(request, 'pairing')
-        try:
-            email = google.claim_pairing(values.code)
-        except PermissionError as problem:
-            raise HTTPException(403, str(problem)) from None
-        return session_response(request, email, 'device', values.name.strip() or 'Android', body={'ok': True, 'email': email})
+        with auth_lock:
+            try:
+                email = google.claim_pairing(values.code)
+            except PermissionError as problem:
+                raise HTTPException(403, str(problem)) from None
+            return session_response(request, email, 'device', values.name.strip() or 'Android', body={'ok': True, 'email': email})
 
     @app.get('/api/devices', dependencies=[Depends(authenticated)])
     def list_devices(request: Request):
@@ -496,8 +570,9 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
     @app.delete('/api/devices/{device_id}', dependencies=[Depends(authenticated)])
     def revoke_device(device_id: str):
-        sessions.revoke_device(device_id)
-        widget_tokens.revoke_device(device_id)
+        with auth_lock:
+            sessions.revoke_device(device_id)
+            widget_tokens.revoke_device(device_id)
         return {'ok': True}
 
     @app.get('/api/usage', dependencies=[Depends(authenticated)])
@@ -529,13 +604,15 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         name: str = Field(min_length=1, max_length=60)
 
     @app.post('/api/widget/tokens')
-    def issue_widget_token(values: WidgetDevice, request: Request, session=Depends(authenticated)):
-        token_id, token = widget_tokens.issue(
-            values.name.strip() or 'Android',
-            sessions.device_id(session_credential(request)),
-            email=session.get('email'),
-        )
-        return {'id': token_id, 'token': token}
+    def issue_widget_token(values: WidgetDevice, request: Request):
+        with auth_lock:
+            session = authenticated(request)
+            token_id, token = widget_tokens.issue(
+                values.name.strip() or 'Android',
+                sessions.device_id(session_credential(request)),
+                email=session.get('email'),
+            )
+            return {'id': token_id, 'token': token}
 
     @app.get('/api/widget/tokens', dependencies=[Depends(authenticated)])
     def list_widget_tokens():
@@ -602,8 +679,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     async def events_stream(request: Request, topics: str = 'services,settings,alert,progress'):
         requested_topics = {t.strip() for t in topics.split(',') if t.strip()}
         session_record = await asyncio.to_thread(current_session, request) if session_lookup else current_session(request)
-        control = request.headers.get('x-stackpad-control', '')
-        is_desktop = bool(control_token) and is_local(request) and secrets.compare_digest(control, control_token)
+        is_desktop = has_control_token(request)
         scheme, _, auth_token = request.headers.get('authorization', '').partition(' ')
         widget_token_cand = auth_token if scheme.lower() == 'bearer' else ''
         is_widget = bool(widget_token_cand) and widget_tokens.verify(widget_token_cand)
@@ -624,7 +700,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                 return True
             if is_widget:
                 return widget_tokens.is_valid(widget_token_cand)
-            record = await asyncio.to_thread(lookup_session, session_cred) if session_lookup else current_session(request)
+            record = await asyncio.to_thread(current_record, session_cred) if session_lookup else current_session(request)
             return bool(record)
 
         lang = request_lang(request.headers)
@@ -888,9 +964,11 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
     @app.post('/api/engine/shutdown', dependencies=[Depends(local_only)])
     def shutdown(values: Shutdown, request: Request):
-        if not control_token or not secrets.compare_digest(request.headers.get('x-stackpad-control', ''), control_token):
+        if not has_control_token(request):
             raise HTTPException(403, 'StackPad가 실행 중인 PC에서 설정해 주세요.')
         failed = engine.stop_all_local() if values.stop_services else []
+        engine.closed.set()
+        serve.close()
         # Answer first, then end the process; services started by StackPad keep running unless asked to stop.
         threading.Timer(0.5, lambda: os._exit(0)).start()
         return {'ok': True, 'failed': failed}
@@ -1033,11 +1111,12 @@ if __name__ == '__main__':
     parser.add_argument('--data-dir')
     parser.add_argument('--web-dir')
     parser.add_argument('--port', type=int, default=48731)
+    parser.add_argument('--no-tailnet', action='store_true', help='disable automatic Tailscale publishing for an isolated engine')
     parser.add_argument('--desktop-exe')
     args = parser.parse_args()
     if args.data_dir is None:
         args.data_dir = str(Path.home() / '.config' / 'stackpad')
-    bootstrap = Path(args.data_dir).resolve()
+    bootstrap = Path(args.data_dir).absolute()
     args.data_dir = str(resolve_data_dir(bootstrap))
     root = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parents[1]))
     web = Path(args.web_dir) if args.web_dir else root / 'dist'
@@ -1075,4 +1154,6 @@ if __name__ == '__main__':
     # The desktop app reads this token to shut the engine down from the tray.
     control_token = secrets.token_urlsafe(32)
     (bootstrap / 'control-token').write_text(control_token, 'utf-8')
-    uvicorn.run(create_app(args.data_dir, web, args.desktop_exe, bootstrap / 'storage-location.json', control_token, args.port), host='127.0.0.1', port=args.port, proxy_headers=True, forwarded_allow_ips='127.0.0.1', log_level='info')
+    uvicorn.run(create_app(args.data_dir, web, args.desktop_exe, bootstrap / 'storage-location.json', control_token,
+                           None if args.no_tailnet else args.port), host='127.0.0.1', port=args.port,
+                proxy_headers=True, forwarded_allow_ips='127.0.0.1', log_level='info')

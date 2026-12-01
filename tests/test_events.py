@@ -130,7 +130,7 @@ class EventsApiTests(unittest.IsolatedAsyncioTestCase):
         # Create widget token directly or via call
         transport = httpx.ASGITransport(app=self.app, client=('127.0.0.1', 50000))
         async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1') as client:
-            client.cookies.set('stackpad_session', self.cred)
+            client.headers['X-StackPad-Session'] = self.cred
             res = await client.post('/api/widget/tokens', json={'name': 'Pixel'}, headers={'Origin': 'http://127.0.0.1'})
             self.assertEqual(res.status_code, 200)
             self.token = res.json()['token']
@@ -221,7 +221,7 @@ class EventsApiTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
     async def test_authenticated_stream_sends_initial_payloads(self):
-        headers = {'Cookie': f'stackpad_session={self.cred}'}
+        headers = {'X-StackPad-Session': self.cred}
         queue, task = await self._open_stream('/api/events?topics=services,settings', headers=headers)
         try:
             start = await asyncio.wait_for(queue.get(), timeout=2.0)
@@ -243,7 +243,7 @@ class EventsApiTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
     async def test_stream_answers_in_the_requested_language(self):
-        headers = {'Cookie': f'stackpad_session={self.cred}', 'X-StackPad-Lang': 'en'}
+        headers = {'X-StackPad-Session': self.cred, 'X-StackPad-Lang': 'en'}
         queue, task = await self._open_stream('/api/events?topics=alert', headers=headers)
         try:
             await asyncio.wait_for(queue.get(), timeout=2.0)
@@ -284,7 +284,7 @@ class EventsApiTests(unittest.IsolatedAsyncioTestCase):
                     pass
 
     async def test_revoked_session_closes_open_stream_without_delivering_new_events(self):
-        headers = {'Cookie': f'stackpad_session={self.cred}'}
+        headers = {'X-StackPad-Session': self.cred}
         queue, task = await self._open_stream('/api/events?topics=services', headers=headers)
         try:
             await asyncio.wait_for(queue.get(), timeout=2.0)  # 200

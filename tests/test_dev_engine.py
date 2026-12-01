@@ -18,7 +18,7 @@ class DevEngineTests(unittest.TestCase):
 
         def auth(request):
             self.assertEqual(request.url.path, '/api/auth')
-            signed_in = active and request.headers.get('cookie') == 'stackpad_session=dev-fixture'
+            signed_in = active and request.headers.get('x-stackpad-session') == 'dev-fixture'
             return httpx.Response(200, json={'authenticated': signed_in, 'email': 'owner@example.test' if signed_in else None})
 
         origin = 'https://stackpad.example.test'
@@ -26,7 +26,7 @@ class DevEngineTests(unittest.TestCase):
             app = create_app(folder, ROOT / 'dist', session_lookup=lambda value: installed_session(installed, value))
             with TestClient(app, base_url=origin) as dev:
                 self.assertEqual(dev.get('/api/system/metrics').status_code, 401)
-                dev.cookies.set('stackpad_session', 'dev-fixture')
+                dev.headers['X-StackPad-Session'] = 'dev-fixture'
                 self.assertEqual(dev.get('/api/system/metrics').status_code, 200)
                 result = dev.put('/api/padsets/default/widget', json={'widget': 'system'}, headers={'Origin': origin})
                 self.assertEqual(result.status_code, 200)

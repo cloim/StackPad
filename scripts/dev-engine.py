@@ -15,7 +15,7 @@ def installed_session(client, credential):
     if not credential or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', credential):
         return None
     try:
-        response = client.get('/api/auth', headers={'Cookie': f'stackpad_session={credential}'})
+        response = client.get('/api/auth', headers={'X-StackPad-Session': credential})
         response.raise_for_status()
         state = response.json()
     except (httpx.HTTPError, ValueError):

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from auth_helper import sign_desktop_request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from main import create_app, VERSION
@@ -21,6 +22,7 @@ class CommandLineApiTests(unittest.TestCase):
         self.app = create_app(self.folder.name, self.folder.name, control_token='cli-token')
         self.engine = self.app.state.engine
         self.client = TestClient(self.app, base_url='http://127.0.0.1:48731', client=('127.0.0.1', 50000))
+        self.client.event_hooks['request'].append(sign_desktop_request)
 
     def call(self, *args, stdin='', lang='ko', token='cli-token'):
         response = self.client.post('/api/cli', json={'args': list(args), 'cwd': str(self.work), 'stdin': stdin},
@@ -33,10 +35,24 @@ class CommandLineApiTests(unittest.TestCase):
         self.assertEqual(result['exit_code'], 0, result['error'])
         return json.loads(result['output'])
 
+    def test_desktop_proof_is_single_use_and_bound_to_body(self):
+        body = b'{"args":["padset","list"]}'
+        path = '/api/cli'
+        signed = self.client.build_request('POST', path, content=body,
+                                           headers={'X-StackPad-Control': 'cli-token'})
+        signed.headers['Content-Type'] = 'application/json'
+        sign_desktop_request(signed)
+        independent = TestClient(self.app, base_url='http://127.0.0.1:48731', client=('127.0.0.1', 50000))
+        self.assertEqual(independent.post(path, content=b'{}', headers={'Content-Type': 'application/json', 'X-StackPad-Control': signed.headers['X-StackPad-Control']}).status_code, 403)
+        self.assertEqual(independent.send(signed).status_code, 200)
+        self.assertEqual(independent.send(signed).status_code, 403)
+        self.assertEqual(independent.post(path, json={}, headers={'X-StackPad-Control': 'cli-token'}).status_code, 403)
+
     def test_requires_the_control_token_from_this_pc(self):
         self.assertEqual(self.client.post('/api/cli', json={'args': ['padset', 'list']}, headers={'X-StackPad-Control': 'wrong'}).status_code, 403)
         self.assertEqual(self.client.post('/api/cli', json={'args': ['padset', 'list']}, headers={'Origin': 'http://127.0.0.1:48731'}).status_code, 403)
         remote = TestClient(self.app, base_url='https://pc.example.ts.net', client=('127.0.0.1', 50001), headers={'X-Forwarded-For': '100.64.0.2'})
+        remote.event_hooks['request'].append(sign_desktop_request)
         self.assertEqual(remote.post('/api/cli', json={'args': ['padset', 'list']}, headers={'X-StackPad-Control': 'cli-token'}).status_code, 403)
 
     def test_help_version_and_usage_errors(self):

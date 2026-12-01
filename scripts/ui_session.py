@@ -1,13 +1,14 @@
 """Seed an isolated test engine's data folder with a signed-in owner, so UI tests skip Google sign-in.
 
 Usage: python scripts/ui_session.py <data-dir> [token]
-Browsers then send the cookie `stackpad_session=<token>` (default: stackpad-ui-test-session).
+Browser fixtures set the origin-local `stackpad_session` value (default: stackpad-ui-test-session).
 """
-import hashlib
 import json
 import sys
-import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
+from session_store import SessionStore
 
 DEFAULT_TOKEN = 'stackpad-ui-test-session'
 OWNER = 'owner@example.com'
@@ -22,10 +23,7 @@ def seed(data_dir, token=DEFAULT_TOKEN):
     config['onboarding_done'] = True
     config['auth'] = {'client_id': 'ui-test.apps.googleusercontent.com', 'client_secret': 'ui-test', 'owner': OWNER, 'allowed': [OWNER]}
     config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), 'utf-8')
-    sessions_path = data / 'sessions.json'
-    sessions = json.loads(sessions_path.read_text('utf-8')) if sessions_path.exists() else {}
-    sessions[hashlib.sha256(token.encode()).hexdigest()] = {'expires': time.time() + 86400, 'email': OWNER, 'kind': 'browser', 'name': '', 'created': time.time()}
-    sessions_path.write_text(json.dumps(sessions), 'utf-8')
+    SessionStore(data).create(token, OWNER)
     return token
 
 

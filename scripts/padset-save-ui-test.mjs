@@ -7,7 +7,9 @@ const page = await browser.newPage({ locale: 'ko-KR' });
 const errors = [];
 page.on('pageerror', error => errors.push(error.message));
 try {
-  await page.context().addCookies([{ name: 'stackpad_session', value: process.env.STACKPAD_TEST_SESSION || 'stackpad-ui-test-session', url: base }]);
+  await page.context().addInitScript(({ origin, value }) => {
+    if (location.origin === origin && !localStorage.getItem('stackpad_session')) localStorage.setItem('stackpad_session', value);
+  }, { origin: new URL(base).origin, value: process.env.STACKPAD_TEST_SESSION || 'stackpad-ui-test-session' });
   const request = async (path, data) => {
     const response = await page.request.post(`${base}/api${path}`, { headers: { origin: base }, data });
     expect(response.ok(), await response.text()).toBe(true);

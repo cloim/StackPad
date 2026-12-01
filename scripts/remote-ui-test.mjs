@@ -33,7 +33,9 @@ try {
   }
   const page = await browser.newPage({ locale: 'ko-KR', viewport: { width: 1280, height: 930 } });
   page.on('pageerror', error => errors.push(error.message));
-  await page.context().addCookies([{ name: 'stackpad_session', value: session, url: base }]);
+  await page.context().addInitScript(({ origin, value }) => {
+    if (location.origin === origin && !localStorage.getItem('stackpad_session')) localStorage.setItem('stackpad_session', value);
+  }, { origin: new URL(base).origin, value: session });
   await page.goto(base);
 
   // Register a remote pad with the systemd helper and a connection test.

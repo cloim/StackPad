@@ -1,5 +1,5 @@
 // `StackPad.exe pad list` and friends for agents: the engine runs the command and this prints its answer.
-use std::{ffi::c_void, fs, io::{Read, Write}, net::{SocketAddr, TcpStream, ToSocketAddrs}, path::PathBuf, time::Duration};
+use std::{ffi::c_void, fs, io::{Read, Write}, path::PathBuf, time::Duration};
 use serde_json::{json, Value};
 
 const COMMANDS: [&str; 7] = ["help", "--help", "-h", "version", "--version", "padset", "pad"];
@@ -79,19 +79,19 @@ fn request(address: &str, body: &str) -> Result<Value, Failure> {
         "StackPad 엔진에 연결하지 못했습니다. StackPad를 실행한 다음 다시 시도해 주세요. (예: StackPad.exe --hidden)",
         "Could not reach the StackPad engine. Start StackPad and try again (for example StackPad.exe --hidden)."));
     let token = token_file().and_then(|path| fs::read_to_string(path).ok()).ok_or_else(not_running)?;
-    match crate::shared::verify_engine_health(address, Some(&token)) {
-        Ok(true) => {}
-        Ok(false) => return Err(Failure::Rejected(crate::text(
+    use crate::shared::EngineConnectionError::{Unavailable, Unverified};
+    let mut stream = match crate::shared::connect_verified(address, token.trim()) {
+        Ok(stream) => stream,
+        Err(Unverified) => return Err(Failure::Rejected(crate::text(
             "엔진이 요청을 거부했습니다. StackPad를 다시 시작한 다음 시도해 주세요.",
             "The engine refused the request. Restart StackPad and try again."))),
-        Err(()) => return Err(not_running()),
-    }
-    let target: SocketAddr = address.to_socket_addrs().ok().and_then(|mut found| found.next()).ok_or_else(not_running)?;
-    let mut stream = TcpStream::connect_timeout(&target, Duration::from_millis(800)).map_err(|_| not_running())?;
+        Err(Unavailable) => return Err(not_running()),
+    };
+    let proof = crate::shared::control_proof(token.trim(), "POST", "/api/cli", body);
     // Group starts wait for each component, so give long commands time to answer.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
     let lang = if crate::korean() { "ko" } else { "en" };
-    let head = format!("POST /api/cli HTTP/1.0\r\nHost: {address}\r\nContent-Type: application/json\r\nX-StackPad-Control: {}\r\nX-StackPad-Lang: {lang}\r\nContent-Length: {}\r\n\r\n", token.trim(), body.len());
+    let head = format!("POST /api/cli HTTP/1.0\r\nHost: {address}\r\nContent-Type: application/json\r\nX-StackPad-Control: {}\r\nX-StackPad-Lang: {lang}\r\nContent-Length: {}\r\n\r\n", proof, body.len());
     stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body.as_bytes())).map_err(|_| not_running())?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).map_err(|_| not_running())?;

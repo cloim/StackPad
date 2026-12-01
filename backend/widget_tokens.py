@@ -11,9 +11,10 @@ MAX_DEVICES = 20
 
 
 class WidgetTokens:
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, account_allowed=lambda email: True):
         # Follows the engine's current data folder, so a storage move keeps the copied file in use.
         self.data_dir = data_dir
+        self.account_allowed = account_allowed
         self.lock = threading.RLock()
         try:
             records = json.loads(self.path.read_text('utf-8')) if self.path.exists() else []
@@ -21,9 +22,9 @@ class WidgetTokens:
                 raise ValueError('Invalid widget token records')
             self.records = [r for r in records if isinstance(r, dict) and isinstance(r.get('hash'), str) and len(r['hash']) == 64
                             and isinstance(r.get('id'), str) and isinstance(r.get('name'), str)]
-            # Tokens from before phone pairing belong to no device, so nothing could ever disconnect them.
-            if any('device' not in r for r in self.records):
-                self.records = [r for r in self.records if 'device' in r]
+            # A legacy credential without an owner cannot be revoked with its account.
+            if any(not r.get('email') or 'device' not in r for r in self.records):
+                self.records = [r for r in self.records if r.get('email') and 'device' in r]
                 self.save()
         except (ValueError, OSError):
             self.records = []
@@ -80,7 +81,7 @@ class WidgetTokens:
             return False
         digest = hashlib.sha256(token.encode()).hexdigest()
         with self.lock:
-            return any(secrets.compare_digest(r['hash'], digest) for r in self.records)
+            return any(secrets.compare_digest(r['hash'], digest) and self.account_allowed(r['email']) for r in self.records)
 
     def verify(self, token):
         if not isinstance(token, str) or not token:
@@ -88,7 +89,7 @@ class WidgetTokens:
         digest = hashlib.sha256(token.encode()).hexdigest()
         with self.lock:
             record = next((r for r in self.records if secrets.compare_digest(r['hash'], digest)), None)
-            if record is None:
+            if record is None or not self.account_allowed(record['email']):
                 return False
             # Record use at most once a minute to avoid rewriting the file on every widget refresh burst.
             if not record['last_used_at'] or time.time() - record['last_used_at'] > 60:

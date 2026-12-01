@@ -4,12 +4,13 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+from auth_helper import sign_desktop_request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from main import create_app
@@ -63,6 +64,7 @@ class GoogleAuthTests(unittest.TestCase):
 
     def client(self, base, host, forwarded=False):
         client = TestClient(self.app, base_url=base, client=(host, 50000), follow_redirects=False)
+        client.event_hooks['request'].append(sign_desktop_request)
         client.headers['Origin'] = base
         if forwarded:
             client.headers['X-Forwarded-For'] = '100.64.0.2'
@@ -166,8 +168,10 @@ class GoogleAuthTests(unittest.TestCase):
         token = FakeTokenEndpoint(app.state.google)
         app.state.google.http = token
         unauth = TestClient(app, base_url='http://127.0.0.1:48731', client=('127.0.0.1', 50000), follow_redirects=False)
+        unauth.event_hooks['request'].append(sign_desktop_request)
         unauth.headers['Origin'] = 'http://127.0.0.1:48731'
         desktop = TestClient(app, base_url='http://127.0.0.1:48731', client=('127.0.0.1', 50000), follow_redirects=False)
+        desktop.event_hooks['request'].append(sign_desktop_request)
         desktop.headers['Origin'] = 'http://127.0.0.1:48731'
         desktop.headers['X-StackPad-Control'] = 'ctrl-secret'
 
@@ -183,6 +187,7 @@ class GoogleAuthTests(unittest.TestCase):
         self.assertEqual(unauth.post('/api/auth/desktop/claim', json=ticket).status_code, 403)
         self.assertTrue(desktop.post('/api/auth/desktop/claim', json=ticket).json()['pending'])
         browser = TestClient(app, base_url='http://127.0.0.1:48731', client=('127.0.0.1', 50000), follow_redirects=False)
+        browser.event_hooks['request'].append(sign_desktop_request)
         start = browser.get(f"/api/auth/google/start?ticket={ticket['ticket']}")
         self.assertEqual(start.status_code, 303)
         state = parse_qs(urlsplit(start.headers['location']).query)['state'][0]
@@ -214,6 +219,7 @@ class GoogleAuthTests(unittest.TestCase):
         self.local.post('/api/auth/accounts', json={'email': 'friend@example.com'})
         self.google.save_external_url(EXTERNAL)
         phone = TestClient(self.app, base_url=EXTERNAL, client=('127.0.0.1', 50001), headers={'X-StackPad-Client': 'android', 'X-Forwarded-For': '100.64.0.3'})
+        phone.event_hooks['request'].append(sign_desktop_request)
         sign_in(self.app, phone, 'friend@example.com', kind='device', name='Pixel')
         widget = phone.post('/api/widget/tokens', json={'name': 'Pixel'}).json()
         self.assertEqual(self.local.delete('/api/auth/accounts/friend@example.com').status_code, 200)
@@ -224,6 +230,7 @@ class GoogleAuthTests(unittest.TestCase):
     def test_per_client_rate_limit_does_not_lock_out_loopback_owner(self):
         self.configure()
         attacker = TestClient(self.app, base_url='http://127.0.0.1:48731', client=('10.0.0.5', 50000), follow_redirects=False)
+        attacker.event_hooks['request'].append(sign_desktop_request)
         for _ in range(100):
             attacker.get('/api/auth/google/start')
         self.assertEqual(attacker.get('/api/auth/google/start').status_code, 429)
@@ -236,6 +243,7 @@ class GoogleAuthTests(unittest.TestCase):
         pairing = self.local.post('/api/pairing').json()
         self.assertTrue(pairing['link'].startswith('stackpad://pair?'))
         phone = TestClient(self.app, base_url=EXTERNAL, client=('127.0.0.1', 50001), headers={'X-StackPad-Client': 'android', 'X-Forwarded-For': '100.64.0.3'})
+        phone.event_hooks['request'].append(sign_desktop_request)
         self.assertEqual(phone.post('/api/pairing/claim', json={'code': 'wrong', 'name': 'Pixel'}).status_code, 403)
         claimed = phone.post('/api/pairing/claim', json={'code': pairing['code'], 'name': 'Pixel'})
         self.assertEqual(claimed.status_code, 200, claimed.text)
@@ -255,11 +263,29 @@ class GoogleAuthTests(unittest.TestCase):
         sign_in(self.app, self.local)
         self.google.save_external_url(EXTERNAL)
         self.assertEqual(self.local.post('/api/pairing').status_code, 200)
-        self.restore.assert_called_with(48731, EXTERNAL)
+        self.restore.assert_called_with(48731, EXTERNAL, ANY)
         self.restore.side_effect = RuntimeError('저장된 외부 주소의 포트를 다른 Tailscale 서비스가 쓰고 있습니다.')
         refused = self.local.post('/api/pairing')
         self.assertEqual(refused.status_code, 409)
         self.assertIn('포트', refused.json()['detail'])
+
+    def test_pairing_enforces_body_limit_for_declared_and_streamed_lengths(self):
+        client = self.external()
+        headers = {'Content-Type': 'application/json'}
+        part = b' ' * 2400
+        for body in (part * 2, iter((part, part))):
+            self.assertEqual(client.post('/api/pairing/claim', headers=headers, content=body).status_code, 413)
+
+    def test_removal_retires_an_unclaimed_pairing_code(self):
+        sign_in(self.app, self.local)
+        account = 'friend@example.com'
+        self.local.post('/api/auth/accounts', json={'email': account})
+        self.google.save_external_url(EXTERNAL)
+        code, _ = self.google.create_pairing(account)
+        self.assertEqual(self.local.delete(f'/api/auth/accounts/{account}').status_code, 200)
+        self.local.post('/api/auth/accounts', json={'email': account})
+        response = self.external().post('/api/pairing/claim', json={'code': code})
+        self.assertEqual(response.status_code, 403)
 
     def test_pairing_code_expires(self):
         sign_in(self.app, self.local)

@@ -1,4 +1,5 @@
 import sys
+import subprocess
 import json
 import time
 import uuid
@@ -54,7 +55,7 @@ class PadsetOrderTests(unittest.TestCase):
 
 class StorageTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(prefix='stackpad-storage-test-', dir=Path.home())
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.source = self.root / 'source'
@@ -102,6 +103,15 @@ class StorageTests(unittest.TestCase):
         self.sessions.create('second-session', 'owner@example.com')
         self.assertIsNotNone(SessionStore(self.target).get('second-session'))
         self.assertIsNone(SessionStore(self.source).get('second-session'))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows ACLs')
+    def test_rejects_existing_target_with_explicit_third_party_write(self):
+        subprocess.run(['icacls', str(self.target), '/grant', '*S-1-5-32-545:(OI)(CI)M'],
+                       check=True, capture_output=True)
+        with self.assertRaises(ValueError):
+            self.storage.change(self.target)
+        self.assertEqual(self.engine.data_dir, self.source)
+        self.assertEqual(list(self.target.iterdir()), [])
 
     def test_same_directory_is_noop_and_nonempty_or_nested_rejected(self):
         self.assertEqual(self.storage.change(self.source), str(self.source.resolve()))
@@ -177,7 +187,7 @@ class StorageTests(unittest.TestCase):
 
 class StorageApiTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(prefix='stackpad-storage-test-', dir=Path.home())
         self.addCleanup(self.temp.cleanup)
         self.source = Path(self.temp.name) / 'source'
         self.target = Path(self.temp.name) / 'target'
@@ -188,7 +198,7 @@ class StorageApiTests(unittest.TestCase):
         self.client.headers['origin'] = 'http://127.0.0.1:48731'
         sign_in(self.app, self.client)
 
-    def test_apply_keeps_login_and_new_engine_accepts_existing_cookie(self):
+    def test_apply_keeps_login_and_new_engine_accepts_existing_header(self):
         with patch('main.select_folder', return_value=str(self.target)) as chooser:
             response = self.client.post('/api/settings/data-directory')
         self.assertEqual(response.status_code, 200)
@@ -196,7 +206,7 @@ class StorageApiTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/settings').json()['data_dir'], str(self.target))
         other = TestClient(main.create_app(resolve_data_dir(self.source), self.source), base_url='http://127.0.0.1:48731', client=('127.0.0.1', 12345))
         with other:
-            other.cookies.update(self.client.cookies)
+            other.headers['X-StackPad-Session'] = self.client.headers['X-StackPad-Session']
             self.assertEqual(other.get('/api/settings').status_code, 200)
 
     def test_cancel_and_error_leave_location_and_release_dialog_lock(self):
@@ -222,7 +232,7 @@ class StorageApiTests(unittest.TestCase):
                 chooser.assert_not_called()
         finally:
             lock.release()
-        self.client.cookies.clear()
+        self.client.headers.pop('X-StackPad-Session')
         with patch('main.select_folder') as chooser:
             self.assertEqual(self.client.post('/api/settings/data-directory').status_code, 401)
             chooser.assert_not_called()

@@ -8,6 +8,10 @@ from pathlib import Path
 
 import httpx
 import psutil
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
+from auth_helper import sign_desktop_request
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from engine import powershell
@@ -15,11 +19,11 @@ import ui_session
 
 root = Path(__file__).resolve().parents[1]
 binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / 'release/StackPad/StackPadEngine.exe'
-folder = tempfile.TemporaryDirectory(prefix='stackpad-package-')
+folder = tempfile.TemporaryDirectory(prefix='stackpad-package-', dir=Path.home())
 session = ui_session.seed(folder.name)
 pid = None
 try:
-    line = subprocess.list2cmdline([str(binary), '--data-dir', folder.name, '--port', '48733']).replace("'", "''")
+    line = subprocess.list2cmdline([str(binary), '--data-dir', folder.name, '--port', '48733', '--no-tailnet']).replace("'", "''")
     working = str(binary.parent).replace("'", "''")
     script = f"""$ErrorActionPreference='Stop'
 $s=New-CimInstance -CimClass (Get-CimClass Win32_ProcessStartup) -Property @{{ShowWindow=[uint16]0}} -ClientOnly
@@ -31,7 +35,8 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
     pid = result['ProcessId']
     created = psutil.Process(pid).create_time()
     base = 'http://127.0.0.1:48733'
-    client = httpx.Client(base_url=base, headers={'Origin': base}, timeout=20)
+    client = httpx.Client(base_url=base, headers={'Origin': base}, timeout=20,
+                          event_hooks={'request': [sign_desktop_request]})
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         try:
@@ -47,7 +52,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
     assert '<title>StackPad</title>' in client.get('/').text
     assert client.get('/settings').status_code == 200
     assert client.get('/api/services').status_code == 401
-    client.cookies.set('stackpad_session', session)
+    client.headers['X-StackPad-Session'] = session
     assert client.get('/api/auth').json()['authenticated']
     service = client.post('/api/services', json={'name': '패키지 실행 검증', 'command': 'ping.exe 127.0.0.1 -n 999', 'cwd': str(root), 'port': None, 'health_url': '', 'color': '#97f7da', 'slot': 0, 'autostart': False})
     assert service.status_code == 200, service.text

@@ -165,6 +165,9 @@ EN = {
     '비어 있는 Tailscale HTTPS 포트를 찾지 못했습니다.': 'No free Tailscale HTTPS port was found.',
     'Tailscale 명령을 실행하지 못했습니다.': 'Could not run the Tailscale command.',
     'Tailscale이 응답하지 않습니다.': 'Tailscale is not responding.',
+    'Tailscale 연결이 종료되었습니다.': 'The Tailscale connection has closed.',
+    'Tailscale 연결을 시작하지 못했습니다.': 'Could not start the Tailscale connection.',
+    '요청 본문이 너무 큽니다.': 'The request body is too large.',
     'Tailscale 주소가 바뀌었습니다. 외부 주소를 다시 연결해 주세요.': 'The Tailscale address has changed. Connect the remote address again.',
     '저장된 외부 주소의 포트를 다른 Tailscale 서비스가 쓰고 있습니다.': 'Another Tailscale service is using the port of the saved remote address.',
     # Usage and widgets

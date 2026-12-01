@@ -382,24 +382,14 @@ class GroupManager:
                 raise
             return True
 
-    def sync_tailnet_domains(self):
+    def sync_tailnet_domains(self, serve):
         """Development pads without a domain URL open through `tailscale serve`, so other devices can reach them too."""
         host = tailscale.host()
         if not host:
             return []
         pads = self.tailnet_pads(host)
         desired = {port for _, _, port, _ in pads if port}
-        with self.lock:
-            previous = set(self.config.get('tailscale_served_ports', []))
-        stale = previous - desired
-        if stale:
-            tailscale.unserve_local_ports(host, stale)
-        ready = tailscale.serve_local_ports(host, desired)
-        with self.lock:
-            new_served = sorted(ready)
-            if new_served != self.config.get('tailscale_served_ports', []):
-                self.config['tailscale_served_ports'] = new_served
-                self.save()
+        ready = tailscale.serve_local_ports(host, desired, serve)
         filled = []
         for pad_id, url, port, empty in pads:
             if port and port not in ready:
