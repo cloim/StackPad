@@ -1,6 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
     <string name="app_name">StackPad</string>
+    <string name="browser_unavailable">Install a browser to open this link.</string>
     <string name="title_activity_main">StackPad</string>
     <string name="package_name">com.cloimism.stackpad</string>
     <string name="custom_url_scheme">com.cloimism.stackpad</string>

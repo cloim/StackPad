@@ -46,7 +46,7 @@ from system_metrics import SystemMetrics
 
 
 # Keep in step with package.json; tests/test_version.py checks it.
-VERSION = '1.1.50'
+VERSION = '1.1.51'
 TAILSCALE_CHECK_SECONDS = 60
 
 

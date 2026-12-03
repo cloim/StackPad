@@ -1,5 +1,6 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
+    <string name="browser_unavailable">링크를 열려면 브라우저를 설치해 주세요.</string>
     <string name="widget_title">에이전트 한도</string>
     <string name="widget_loading">사용량을 불러오는 중이에요</string>
     <string name="widget_description">Claude, Codex와 Antigravity의 5시간, 1주일 사용률</string>

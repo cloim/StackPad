@@ -1,14 +1,20 @@
 package com.cloimism.stackpad;
 
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.os.Bundle;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebView;
+import android.widget.Toast;
 import com.cloimism.stackpad.alerts.AlertBridgePlugin;
 import com.cloimism.stackpad.widget.WidgetBridgePlugin;
 import com.cloimism.stackpad.widget.WidgetStore;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.CapConfig;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.regex.Pattern;
@@ -30,7 +36,47 @@ public class MainActivity extends BridgeActivity {
         String server = new WidgetStore(this).server();
         if (server != null) config = remoteConfig(server);
         super.onCreate(savedInstanceState);
+        if (bridge != null) {
+            URI appUrl = URI.create(bridge.getAppUrl());
+            bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    if (request.isForMainFrame() && usesDifferentWebPort(appUrl, request.getUrl().toString())) {
+                        Intent browser = new Intent(Intent.ACTION_VIEW, request.getUrl());
+                        browser.addCategory(Intent.CATEGORY_BROWSABLE);
+                        try {
+                            startActivity(browser);
+                        } catch (ActivityNotFoundException e) {
+                            Toast.makeText(MainActivity.this, R.string.browser_unavailable, Toast.LENGTH_SHORT).show();
+                        }
+                        return true;
+                    }
+                    return super.shouldOverrideUrlLoading(view, request);
+                }
+            });
+        }
         handleIntent(getIntent());
+    }
+
+    // Capacitor checks the scheme and host but does not distinguish ports on the same host.
+    static boolean usesDifferentWebPort(URI appUrl, String target) {
+        URI destination;
+        try {
+            destination = URI.create(target);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        String scheme = appUrl.getScheme();
+        if (!("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
+                || !scheme.equalsIgnoreCase(destination.getScheme())
+                || appUrl.getHost() == null
+                || !appUrl.getHost().equalsIgnoreCase(destination.getHost())) {
+            return false;
+        }
+        int defaultPort = "https".equalsIgnoreCase(scheme) ? 443 : 80;
+        int appPort = appUrl.getPort() == -1 ? defaultPort : appUrl.getPort();
+        int targetPort = destination.getPort() == -1 ? defaultPort : destination.getPort();
+        return appPort != targetPort;
     }
 
     @Override
