@@ -79,7 +79,7 @@ class GroupInput(BaseModel):
 class ComponentInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
     id: str | None = None
-    kind: Literal['local', 'remote', 'docker'] = 'local'
+    kind: Literal['local', 'remote', 'docker', 'compose'] = 'local'
     name: str = Field(min_length=1, max_length=40)
     command: str = Field(default='', max_length=2000)
     cwd: str = Field(default='', max_length=500)
@@ -87,6 +87,7 @@ class ComponentInput(BaseModel):
     health_url: str = Field(default='', max_length=1000)
     remote: RemoteSpec | None = None
     container: str = ''
+    compose_file: str = Field(default='', max_length=500)
     restart_policy: Literal['never', 'on-failure'] = 'never'
     restart_max: int = Field(default=3, ge=1, le=10)
 
@@ -184,7 +185,8 @@ class GroupManager:
                 raise ValueError('전체 패드의 설정에서 삭제해 주세요.')
             for sid in ids:
                 self.check_group_busy(sid)
-                if self.owned(self.service(sid)) or (self.service(sid).get('kind') == 'docker' and self.docker_state(self.service(sid))['active']):
+                service = self.service(sid)
+                if self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']) or (service.get('kind') == 'compose' and self.compose_state(service)['active']):
                     raise ValueError('패드를 중지한 다음 삭제해 주세요.')
             previous = copy.deepcopy(self.config)
             try:
@@ -211,7 +213,7 @@ class GroupManager:
     def save_pad(self, values, pad_id=None, metadata_only=False):
         # Import after engine module initialization; reuse the existing command validation.
         from engine import RemoteServiceInput, ServiceInput
-        from docker_services import DockerServiceInput
+        from docker_services import DockerServiceInput, ComposeServiceInput
         from remote import LOCAL_KEYS
         with self.lock:
             self.padset(values.padset_id)
@@ -243,13 +245,19 @@ class GroupManager:
                     if any(s.get('kind') == 'docker' and s.get('container') == data['container'] and s['id'] not in old_ids for s in self.config['services']) or any(s.get('container') == data['container'] for s in validated):
                         raise ValueError('이미 등록된 컨테이너입니다.')
                     validated.append(data)
+                elif c.kind == 'compose':
+                    data = ComposeServiceInput(name=c.name, compose_file=c.compose_file, slot=values.slot, color=values.color, autostart=values.autostart, padset_id=values.padset_id).model_dump()
+                    normalized = os.path.normcase(data['compose_file'])
+                    if any(s.get('kind') == 'compose' and os.path.normcase(s.get('compose_file', '')) == normalized and s['id'] not in old_ids for s in self.config['services']) or any(s.get('kind') == 'compose' and os.path.normcase(s.get('compose_file', '')) == normalized for s in validated):
+                        raise ValueError('이미 등록된 Compose 파일입니다.')
+                    validated.append(data)
                 else:
                     validated.append(ServiceInput(name=c.name, command=c.command, cwd=c.cwd, port=c.port, health_url=c.health_url, slot=values.slot, color=values.color, autostart=values.autostart, restart_policy=c.restart_policy, restart_max=c.restart_max).model_dump())
             for data in validated:
                 data['padset_id'] = values.padset_id
             if running or metadata_only:
                 # Keep process ownership, monitoring samples and restart history intact.
-                execution_keys = ('kind', 'command', 'cwd', 'port', 'remote', 'container')
+                execution_keys = ('kind', 'command', 'cwd', 'port', 'remote', 'container', 'compose_file')
                 if [c.id for c in values.components] != old_ids or any(
                     old.get(key) != data.get(key)
                     for old, data in zip(old_services, validated) for key in execution_keys
@@ -270,7 +278,7 @@ class GroupManager:
             for component, data in zip(values.components, validated):
                 existing = self.service(component.id) if component.id else None
                 # A component that switched kind keeps its id and log but not the other kind's settings.
-                kept = {k: v for k, v in (existing or {}).items() if k not in (*LOCAL_KEYS, 'remote', 'container', *LINK_KEYS)}
+                kept = {k: v for k, v in (existing or {}).items() if k not in (*LOCAL_KEYS, 'remote', 'container', 'compose_file', *LINK_KEYS)}
                 prepared.append({**kept, **data, 'id': component.id or uuid.uuid4().hex, 'runtime': None, 'error': ''})
             group = None
             if len(prepared) > 1:
@@ -434,7 +442,7 @@ class GroupManager:
             for sid in affected:
                 service = self.service(sid)
                 self.check_group_busy(sid)
-                if old and (self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active'])):
+                if old and (self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']) or (service.get('kind') == 'compose' and self.compose_state(service)['active'])):
                     raise ValueError('그룹을 중지한 다음 구성을 변경해 주세요.')
                 other = self.member_group(sid)
                 if other and other['id'] != group_id:
@@ -466,7 +474,7 @@ class GroupManager:
             members = [self.service(sid) for sid in group['member_ids']]
             for service in members:
                 self.check_group_busy(service['id'])
-            if any(self.owned(s) or (s.get('kind') == 'docker' and self.docker_state(s)['active']) for s in members):
+            if any(self.owned(s) or (s.get('kind') == 'docker' and self.docker_state(s)['active']) or (s.get('kind') == 'compose' and self.compose_state(s)['active']) for s in members):
                 raise ValueError('그룹을 중지한 다음 해제해 주세요.')
             occupied = {s['slot'] for s in self.config['services'] if s['id'] not in group['member_ids'] and s['padset_id'] == group['padset_id']}
             available = [group['slot'], *[s for s in range(16) if s not in occupied and s != group['slot']]]
@@ -526,27 +534,49 @@ class GroupManager:
                     with self.lock:
                         if hasattr(self, 'group_progress'):
                             self.group_progress[group_id] = prog
+                        kind = self.service(sid).get('kind', 'local')
                     if hasattr(self, 'events'):
                         self.events.publish('progress', {'group_id': group_id, **prog})
-                    deadline = time.monotonic() + 30
+                    deadline = time.monotonic() + (60 if kind == 'compose' else 30)
                     next_probe = 0
                     while True:
-                        with self.lock:
-                            active = self.active(sid)
-                            ready = self.status_of(sid) == 'running'
-                        if not active:
-                            raise ValueError(f"{self.service(sid)['name']}: 실행이 종료되었습니다. 로그를 확인해 주세요.")
-                        if not ready:
+                        if kind == 'compose':
                             with self.lock:
                                 service = dict(self.service(sid))
-                            can_probe = service.get('kind', 'local') == 'local' and (service.get('health_url') or service.get('port'))
-                            if can_probe and time.monotonic() >= next_probe:
-                                if self.local_ready(service) is True:
-                                    with self.lock:
-                                        if self.owned(self.service(sid)):
-                                            self.samples[sid] = {**self.samples.get(sid, {}), 'status': 'running', 'message': ''}
-                                    ready = True
+                                cached = self.samples.get(sid)
+                            if cached is None:
+                                cached = self.compose_state(service)
+                                with self.lock:
+                                    self.samples[sid] = cached
+                            active = bool(cached.get('active'))
+                            ready = cached.get('status') == 'running'
+                            if not active:
+                                raise ValueError(f"{service['name']}: 실행이 종료되었습니다. 로그를 확인해 주세요.")
+                            if not ready and time.monotonic() >= next_probe:
+                                sample = self.compose_state(service)
+                                with self.lock:
+                                    self.samples[sid] = sample
+                                if not sample['active']:
+                                    raise ValueError(f"{service['name']}: 실행이 종료되었습니다. 로그를 확인해 주세요.")
+                                ready = sample['status'] == 'running'
                                 next_probe = time.monotonic() + 1
+                        else:
+                            with self.lock:
+                                active = self.active(sid)
+                                ready = self.status_of(sid) == 'running'
+                            if not active:
+                                raise ValueError(f"{self.service(sid)['name']}: 실행이 종료되었습니다. 로그를 확인해 주세요.")
+                            if not ready:
+                                with self.lock:
+                                    service = dict(self.service(sid))
+                                can_probe = service.get('kind', 'local') == 'local' and (service.get('health_url') or service.get('port'))
+                                if can_probe and time.monotonic() >= next_probe:
+                                    if self.local_ready(service) is True:
+                                        with self.lock:
+                                            if self.owned(self.service(sid)):
+                                                self.samples[sid] = {**self.samples.get(sid, {}), 'status': 'running', 'message': ''}
+                                        ready = True
+                                    next_probe = time.monotonic() + 1
                         if ready:
                             break
                         if time.monotonic() >= deadline or self.closed.wait(.2):

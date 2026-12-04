@@ -91,6 +91,7 @@ PAD_HELP = '''pad add, pad update 옵션
   --port N                  확인할 포트, none이면 지웁니다
   --health-url U            로컬 상태 확인 주소
   --container NAME          Docker 컨테이너
+  --compose FILE            Docker Compose 파일 경로 (.yml, .yaml)
   --restart never|on-failure  비정상 종료 시 자동 재시작 정책
   --restart-max N           10분 내 최대 재시작 횟수 (기본 3)
 
@@ -165,6 +166,7 @@ def parser():
         command.add_argument('--port')
         command.add_argument('--health-url')
         command.add_argument('--container')
+        command.add_argument('--compose', dest='compose_file')
         command.add_argument('--restart', dest='restart_policy', choices=['never', 'on-failure'])
         command.add_argument('--restart-max', dest='restart_max', type=int)
     move = pad.add_parser('move', add_help=False)
@@ -234,6 +236,8 @@ def pad_status(members, desired='stopped'):
         return 'checking' if (desired == 'running' and 'checking' in statuses) else 'stopped'
     if len(active) < len(members):
         return 'partial'
+    if 'partial' in statuses:
+        return 'partial'
     return 'starting' if 'starting' in statuses else 'running'
 
 
@@ -246,6 +250,8 @@ def component_settings(service):
         return {'remote': service.get('remote')}
     if kind == 'docker':
         return {'container': service.get('container', '')}
+    if kind == 'compose':
+        return {'compose_file': service.get('compose_file', '')}
     return {key: service.get(key) for key in ('command', 'cwd', 'port', 'health_url', 'restart_policy', 'restart_max')}
 
 
@@ -358,7 +364,7 @@ def pad_body(engine, args, context, base=None):
         if getattr(args, key) is not None:
             body[key] = getattr(args, key)
     local = {key: getattr(args, key) for key in ('command', 'cwd', 'port', 'health_url', 'restart_policy', 'restart_max') if getattr(args, key) is not None}
-    if local or args.container is not None:
+    if local or args.container is not None or args.compose_file is not None:
         components = body.get('components') or []
         if len(components) > 1:
             raise ValueError('여러 구성을 가진 패드는 --json으로 구성을 지정해 주세요.')
@@ -366,6 +372,8 @@ def pad_body(engine, args, context, base=None):
         component['name'] = body.get('name') or component.get('name') or ''
         if args.container is not None:
             component = {'id': component.get('id'), 'name': component['name'], 'kind': 'docker', 'container': args.container}
+        elif args.compose_file is not None:
+            component = {'id': component.get('id'), 'name': component['name'], 'kind': 'compose', 'compose_file': folder(args.compose_file, context)}
         else:
             if component.get('kind', 'local') != 'local':
                 component = {'id': component.get('id'), 'name': component['name']}
@@ -437,7 +445,7 @@ def run_pad(engine, args, context):
         if not body.get('name'):
             raise ValueError('--name으로 패드 이름을 입력해 주세요.')
         if not body.get('components'):
-            raise ValueError('--command, --container 또는 --json으로 구성을 입력해 주세요.')
+            raise ValueError('--command, --container, --compose 또는 --json으로 구성을 입력해 주세요.')
         with engine.lock:
             body.setdefault('slot', first_free_slot(engine, body['padset_id']))
             if 'color' not in body:

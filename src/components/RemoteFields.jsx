@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Container, LoaderCircle, Monitor, PlugZap, Server, WandSparkles } from 'lucide-react';
+import { Container, Layers, LoaderCircle, Monitor, PlugZap, Server, WandSparkles } from 'lucide-react';
 import { t } from '../i18n.js';
 
 export const emptyRemote = { host: '', start: '', stop: '', status: '', logs: '', health_url: '' };
@@ -12,6 +12,7 @@ export function KindSwitch({ kind, onChange, disabled, local, docker = true }) {
     <button type="button" role="radio" aria-checked={kind === 'local'} disabled={disabled} onClick={() => onChange('local')}><Monitor size={13} aria-hidden="true" />{t('로컬')}</button>
     <button type="button" role="radio" aria-checked={kind === 'remote'} disabled={disabled || (!local && kind !== 'remote')} onClick={() => onChange('remote')}><Server size={13} />{t('원격 서버')}</button>
     {(docker || kind === 'docker') && <button type="button" role="radio" aria-checked={kind === 'docker'} disabled={disabled} onClick={() => onChange('docker')}><Container size={13} aria-hidden="true" />{t('도커')}</button>}
+    {(docker || kind === 'compose') && <button type="button" role="radio" aria-checked={kind === 'compose'} disabled={disabled} onClick={() => onChange('compose')}><Layers size={13} aria-hidden="true" />{t('컴포즈')}</button>}
     {!local && kind !== 'remote' && <small className="basis-full px-1.5 pt-0.5 text-[11px] text-[#5c6654]">{t('원격 서버는 이 PC에서 접속해 등록할 수 있어요.')}</small>}
   </div>;
 }

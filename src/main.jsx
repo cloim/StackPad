@@ -258,6 +258,7 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
     }
     if (active.length === 0) return desired === 'running' && statuses.includes('checking') ? 'checking' : 'stopped';
     if (active.length < members.length) return 'partial';
+    if (statuses.includes('partial')) return 'partial';
     return statuses.includes('starting') ? 'starting' : 'running';
   };
   const pads = [
@@ -293,7 +294,7 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
   const [historyMetric, setHistoryMetric] = useState('cpu');
 
   useEffect(() => {
-    if (!logId || remoteLog || logService?.kind === 'docker') {
+    if (!logId || remoteLog || logService?.kind === 'docker' || logService?.kind === 'compose') {
       setHistory({ cpu: [], memory: [] });
       return;
     }
@@ -567,7 +568,7 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
         if (loading) return <div key={slot} className={`${padFrame} skeleton`} />;
         if (!service) return <EmptyPad key={slot} slot={slot} enabled={connected} onRegister={() => { if (Date.now() >= suppressClick.current) setPadEditor({ slot }); }} />;
         const pending = busy.has(service.id) || service.busy || service.members?.some(s => busy.has(s.id));
-        const tags = (service.isGroup ? service.members : [service]).filter(s => s.kind === 'remote' || s.kind === 'docker' || s.port);
+        const tags = (service.isGroup ? service.members : [service]).filter(s => s.kind === 'remote' || s.kind === 'docker' || s.kind === 'compose' || s.port);
         const groupProg = groupProgress?.[service.id];
         let stateText = pending ? t('처리 중') : labels[service.status];
         let progressPct = null;
@@ -617,9 +618,11 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
                                           ? ` @${s.remote.host}`
                                           : s.kind === "docker"
                                             ? ` ${s.container_ports?.length ? s.container_ports.map((port) => `:${port}`).join(", ") : t(":포트 없음")}`
-                                            : s.port
-                                              ? ` :${s.port}`
-                                              : t(" :포트 없음")}
+                                            : s.kind === "compose"
+                                              ? ` ${s.container_ports?.length ? s.container_ports.map((port) => `:${port}`).join(", ") : s.compose_total ? `${s.compose_running ?? 0}/${s.compose_total}` : t(":포트 없음")}`
+                                              : s.port
+                                                ? ` :${s.port}`
+                                                : t(" :포트 없음")}
                                   </span>
                               ))
                             : t("명령 실행")}
@@ -692,7 +695,7 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
           return <button role="menuitem" className="menu-delete" disabled={!connected || busy.has(menuPad.id) || menuPad.busy || running} aria-describedby={running ? 'pad-menu-delete-hint' : undefined} onClick={() => { setPadMenu(null); setDeleting(menuPad); }}><Trash2 size={14} /><span>{t('삭제')}</span>{running && <span className="menu-hint" id="pad-menu-delete-hint" aria-hidden="true">{t('종료 후 삭제할 수 있어요')}</span>}</button>;
         })()}
         {menuLinkTarget && <button role="menuitem" onClick={() => openLink(menuPad, menuLinkTarget)}>{menuLinkTarget === 'domain' ? <Globe size={14} /> : <Monitor size={14} />}{t('브라우저에서 열기')}</button>}
-        {settings?.tools?.vscode !== false && (menuPad.isGroup ? menuPad.members : [menuPad]).some(s => !s.kind || s.kind === 'local') && <button role="menuitem" disabled={!connected} onClick={() => openInCode(menuPad)}><Code size={14} />{t('VSCode로 열기')}</button>}
+        {settings?.tools?.vscode !== false && (menuPad.isGroup ? menuPad.members : [menuPad]).some(s => !s.kind || s.kind === 'local' || s.kind === 'compose') && <button role="menuitem" disabled={!connected} onClick={() => openInCode(menuPad)}><Code size={14} />{t('VSCode로 열기')}</button>}
       </div>
     </div>}
     {sceneMenu && <div className="fixed inset-0 z-[900]" onPointerDown={() => setSceneMenu(null)} onContextMenu={event => { event.preventDefault(); setSceneMenu(null); }}>
@@ -706,15 +709,16 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
       {detailServices.length > 1 && <Tabs label={t('등록된 서비스')} tabs={detailServices.map(service => ({ id: service.id, name: service.name, badge: groupProgress?.[current.id]?.current_id === service.id ? t('진행 중') : (service.status === 'unreachable' || service.status === 'error') ? labels[service.status] : undefined }))} value={logId} onChange={setComponentId} prefix="service-detail" />}
       {logService && <DetailScroll role={detailServices.length > 1 ? 'tabpanel' : 'region'} id="service-detail-panel" ariaLabel={detailServices.length > 1 ? undefined : t('서비스 상세')} ariaLabelledBy={detailServices.length > 1 ? `service-detail-tab-${logId}` : undefined}>
         <dl className="[&_dd]:text-[#3a4535] [&_dt]:text-[#6b7564]">
-          <div><dt>{t('타입')}</dt><dd>{logService.kind === 'docker' ? t('도커') : logService.kind === 'remote' ? t('원격 서버') : t('로컬 프로세스')}</dd></div>
+          <div><dt>{t('타입')}</dt><dd>{logService.kind === 'docker' ? t('도커') : logService.kind === 'compose' ? t('도커 컴포즈') : logService.kind === 'remote' ? t('원격 서버') : t('로컬 프로세스')}</dd></div>
           <div><dt>{t('러닝타임')}</dt><dd>{logService.active ? timeLabel(logService.uptime || 0) : labels[logService.rawStatus || logService.status]}</dd></div>
           <div><dt>{t('메모리')}</dt><dd>{logService.memory == null ? t('확인 정보 없음') : `${logService.memory} MB`}</dd></div>
           <div><dt>PID</dt><dd>{logService.pid || logService.external_pid || t('없음')}</dd></div>
-          <div><dt>{t('포트')}</dt><dd>{logService.kind === 'docker' ? logService.container_ports?.join(', ') || t('없음') : logService.port || t('없음')}</dd></div>
+          <div><dt>{t('포트')}</dt><dd>{logService.kind === 'docker' || logService.kind === 'compose' ? logService.container_ports?.join(', ') || t('없음') : logService.port || t('없음')}</dd></div>
           {logService.kind === 'docker' && <div><dt>{t('컨테이너 ID')}</dt><dd><code>{logService.container?.slice(0, 12)}</code></dd></div>}
+          {logService.kind === 'compose' && <><div><dt>{t('컴포즈 파일')}</dt><dd><code className="break-all">{logService.compose_file}</code></dd></div>{logService.compose_services?.length > 0 && <div><dt>{t('구성 컨테이너')}</dt><dd>{logService.compose_services.map(c => `${c.service || c.name} (${c.state}${c.health ? `/${c.health}` : ''})`).join(', ')}</dd></div>}</>}
           {logService.kind === 'remote' && <><div><dt>{t('호스트')}</dt><dd>{logService.remote.host}</dd></div><div><dt>{t('마지막 확인')}</dt><dd>{logService.checked_ago == null ? t('확인 중') : t('{0} 전', timeLabel(logService.checked_ago))}</dd></div><div><dt>{t('마지막 명령')}</dt><dd>{lastCommand(logService.last)}</dd></div></>}
         </dl>
-        {logService.kind !== 'docker' && logService.kind !== 'remote' && (history.cpu?.length > 0 || history.memory?.length > 0) && (() => {
+        {logService.kind !== 'docker' && logService.kind !== 'compose' && logService.kind !== 'remote' && (history.cpu?.length > 0 || history.memory?.length > 0) && (() => {
           const isCpu = historyMetric === 'cpu';
           const list = isCpu ? history.cpu : history.memory;
           const currentVal = list.length > 0 ? list[list.length - 1] : 0;
@@ -749,7 +753,7 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
     {padEditor && <PadForm pad={editingPad} slot={padEditor.slot} defaultCwd={settings?.recommend_roots?.[0] || ''} tools={settings?.tools} {...{ padsets, padsetId, services, groups, scenes, schedules, api, colors, colorNames, local, onError }} onClose={() => setPadEditor(null)} onSaved={async () => { await refresh(); setSelected(null); }} />}
     <ConfirmModal isOpen={!!takeover} title={t('외부 실행 넘겨받기')} danger={false} confirmLabel={t('종료 후 다시 실행')} message={t('{0} 서버가 StackPad 밖에서 실행 중입니다. 외부에서 실행한 서버를 종료하고 StackPad에서 다시 실행할까요?', takeover?.name)} onCancel={() => setTakeover(null)} onConfirm={() => { const pad = takeover; setTakeover(null); toggle(pad, { takeover: true }); }} />
     <ConfirmModal isOpen={!!stopping} title={t('운영 서비스 종료')} confirmLabel={t('종료')} message={t('{0}은 운영용 패드입니다. 종료하면 이 서비스를 쓰는 사용자의 접속이 끊어집니다. 종료할까요?', stopping?.name)} onCancel={() => setStopping(null)} onConfirm={() => { const pad = stopping; setStopping(null); toggle(pad, { stopConfirmed: true }); }} />
-    <ConfirmModal isOpen={!!deleting} title={t('패드 삭제')} confirmLabel={t('삭제')} message={deleting ? t('{0} 패드 등록을 삭제할까요? 실행 로그 파일은 보관됩니다.', deleting.name) + ((deleting.isGroup ? deleting.members : [deleting]).some(s => s.kind === 'docker') ? t(' 도커 컨테이너는 그대로 유지됩니다.') : '') + ((deleting.isGroup ? deleting.members : [deleting]).some(s => s.kind === 'remote') ? t(' 원격 서버에서 실행 중인 서비스는 그대로 유지됩니다.') : '') : ''} onCancel={() => setDeleting(null)} onConfirm={remove} />
+    <ConfirmModal isOpen={!!deleting} title={t('패드 삭제')} confirmLabel={t('삭제')} message={deleting ? t('{0} 패드 등록을 삭제할까요? 실행 로그 파일은 보관됩니다.', deleting.name) + ((deleting.isGroup ? deleting.members : [deleting]).some(s => s.kind === 'docker' || s.kind === 'compose') ? t(' 도커 컨테이너는 그대로 유지됩니다.') : '') + ((deleting.isGroup ? deleting.members : [deleting]).some(s => s.kind === 'remote') ? t(' 원격 서버에서 실행 중인 서비스는 그대로 유지됩니다.') : '') : ''} onCancel={() => setDeleting(null)} onConfirm={remove} />
   </>;
 }
 

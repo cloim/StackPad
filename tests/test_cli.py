@@ -226,6 +226,30 @@ class CommandLineApiTests(unittest.TestCase):
         self.ok('scene', 'delete', 'Dev')
         self.assertEqual(len(self.ok('scene', 'list')), 0)
 
+    def test_compose_pad_cli_and_help(self):
+        compose = self.work / 'docker-compose.yml'
+        compose.write_text('services:\n  db:\n    image: postgres:16\n', 'utf-8')
+        for lang in ('ko', 'en'):
+            self.assertIn('--compose FILE', self.call('help', 'pad', lang=lang)['output'])
+        added = self.ok('pad', 'add', '--name', 'Halla Compose', '--compose', 'docker-compose.yml')['pad']
+        self.assertEqual(added['components'][0]['kind'], 'compose')
+        self.assertEqual(added['components'][0]['compose_file'], str(compose.resolve()))
+        shown = self.ok('pad', 'show', 'Halla Compose')
+        self.assertEqual(shown['input']['components'][0]['compose_file'], str(compose.resolve()))
+        # Group pad mixing compose + local via --json
+        group_body = {
+            'name': 'Halla Dev',
+            'wait_ready': True,
+            'components': [
+                {'kind': 'compose', 'name': 'Halla Compose', 'compose_file': str(compose.resolve())},
+                {'kind': 'local', 'name': 'Halla API', 'command': 'uv run uvicorn main:app', 'cwd': str(self.work), 'port': 8000},
+            ],
+        }
+        self.ok('pad', 'delete', added['id'])
+        group = self.ok('pad', 'add', '--json', '-', stdin=json.dumps(group_body))['pad']
+        self.assertEqual([c['kind'] for c in group['components']], ['compose', 'local'])
+        self.assertEqual(group['components'][0]['compose_file'], str(compose.resolve()))
+
 
 if __name__ == '__main__':
     unittest.main()

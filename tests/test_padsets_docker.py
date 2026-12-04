@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from engine import Engine, ServiceInput
 from groups import GroupInput, PadInput
 from padsets import PadsetInput, PadsetWidgetInput
-from docker_services import DockerServiceInput, docker_cli
+from docker_services import DockerServiceInput, ComposeServiceInput, docker_cli, compose_cli
 
 
 class PadsetTests(unittest.TestCase):
@@ -199,6 +199,176 @@ class DockerTests(unittest.TestCase):
         for target in ('--help', 'x & calc', 'x\nname'):
             with self.assertRaises(ValueError):
                 DockerServiceInput(name='웹', container=target, slot=0)
+
+
+class ComposeTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.project_dir = Path(self.directory.name) / 'halla'
+        self.project_dir.mkdir()
+        self.compose_file = self.project_dir / 'docker-compose.yml'
+        self.compose_file.write_text('services:\n  postgres:\n    image: postgres:16\n  redis:\n    image: redis:8\n', 'utf-8')
+        self.engine = Engine(self.directory.name)
+        self.states = [
+            {'ID': 'c1', 'Name': 'halla-postgres', 'Service': 'postgres', 'Project': 'halla', 'State': 'exited', 'Health': '', 'ExitCode': 0, 'Status': 'Exited (0) 2 minutes ago', 'Publishers': []},
+            {'ID': 'c2', 'Name': 'halla-redis', 'Service': 'redis', 'Project': 'halla', 'State': 'exited', 'Health': '', 'ExitCode': 0, 'Status': 'Exited (0) 2 minutes ago', 'Publishers': []},
+        ]
+        self.commands = []
+        self.log_output = (
+            'halla-postgres  | 2026-12-04T02:26:28.000000000Z ready to accept connections\n'
+            'halla-redis  | 2026-12-04T02:26:29.500000000Z Ready to accept connections tcp\n'
+        )
+        self.mock = patch('docker_services.compose_cli', side_effect=self.cli)
+        self.mock.start()
+        self.addCleanup(self.mock.stop)
+
+    def cli(self, *args, cwd=None, timeout=25, include_stderr=False):
+        self.commands.append((args, cwd))
+        if args[0] == 'ls':
+            return json.dumps([{'Name': 'halla', 'Status': 'running(2)', 'ConfigFiles': str(self.compose_file)}])
+        if 'ps' in args:
+            return '\n'.join(json.dumps(row) for row in self.states)
+        if 'up' in args:
+            for row in self.states:
+                row['State'] = 'running'
+                row['Health'] = 'healthy' if row['Service'] == 'postgres' else ''
+                row['Status'] = 'Up 5 seconds (healthy)' if row['Service'] == 'postgres' else 'Up 5 seconds'
+                row['Publishers'] = [{'PublishedPort': 5432 if row['Service'] == 'postgres' else 6379, 'Protocol': 'tcp'}]
+            return ''
+        if 'stop' in args:
+            for row in self.states:
+                row['State'] = 'exited'
+                row['Health'] = ''
+                row['Status'] = 'Exited (0) 1 second ago'
+                row['Publishers'] = []
+            return ''
+        if 'logs' in args:
+            return self.log_output
+        return ''
+
+    def register(self, name='Halla Compose', slot=0):
+        return self.engine.save_pad(PadInput(
+            name=name,
+            slot=slot,
+            components=[{'name': name, 'kind': 'compose', 'compose_file': str(self.compose_file)}],
+        ))
+
+    def test_register_start_status_logs_stop_and_delete(self):
+        pid = self.register()
+        self.assertEqual(self.engine.service(pid)['compose_file'], str(self.compose_file.resolve()))
+        self.assertEqual(self.engine.pad_folder(pid), str(self.project_dir.resolve()))
+
+        self.engine.start(pid)
+        self.assertTrue(self.engine.active(pid))
+        snap = self.engine.snapshot()[0]
+        self.assertEqual(snap['status'], 'running')
+        self.assertEqual(snap['compose_project'], 'halla')
+        self.assertEqual(snap['compose_running'], 2)
+        self.assertEqual(snap['compose_total'], 2)
+        self.assertEqual(snap['container_ports'], ['5432', '6379'])
+        self.assertGreaterEqual(snap['uptime'], 5)
+
+        # Partial state when one container stops cleanly
+        self.states[1]['State'] = 'exited'
+        self.assertEqual(self.engine.status_of(pid), 'partial')
+
+        # Unhealthy state when healthcheck fails
+        self.states[1]['State'] = 'running'
+        self.states[0]['Health'] = 'unhealthy'
+        self.assertEqual(self.engine.status_of(pid), 'unhealthy')
+
+        # Cannot delete while running
+        with self.assertRaises(ValueError):
+            self.engine.delete_pad(pid)
+
+        # Initial and incremental logs
+        first = self.engine.logs_offset(pid)
+        self.assertTrue(first['reset'])
+        self.assertIn('halla-postgres  | ready to accept connections', first['text'])
+        self.assertIn('halla-redis  | Ready to accept connections tcp', first['text'])
+        self.assertEqual(first['offset'], '2026-12-04T02:26:29.500000000Z')
+
+        self.log_output = (
+            'halla-redis  | 2026-12-04T02:26:29.500000000Z Ready to accept connections tcp\n'
+            'halla-redis  | 2026-12-04T02:26:31.000000000Z new log line\n'
+        )
+        second = self.engine.logs_offset(pid, file=first['file'], offset=first['offset'])
+        self.assertFalse(second['reset'])
+        self.assertEqual(second['text'], 'halla-redis  | new log line\n')
+        self.assertEqual(second['offset'], '2026-12-04T02:26:31.000000000Z')
+
+        self.engine.stop(pid)
+        self.assertFalse(self.engine.active(pid))
+        self.engine.delete_pad(pid)
+        self.assertFalse(any('down' in cmd[0] for cmd in self.commands))
+
+    def test_group_wait_ready_waits_for_compose_health(self):
+        app_started = []
+        gid = self.engine.save_pad(PadInput(
+            name='Halla Dev',
+            slot=0,
+            wait_ready=True,
+            components=[
+                {'name': 'Halla Compose', 'kind': 'compose', 'compose_file': str(self.compose_file)},
+                {'name': 'Halla API', 'kind': 'local', 'command': 'echo api', 'cwd': str(self.project_dir)},
+            ],
+        ))
+        comp_id, api_id = self.engine.group(gid)['member_ids']
+        ps_calls = {'n': 0}
+        orig_cli = self.cli
+
+        def staged_cli(*args, cwd=None, timeout=25, include_stderr=False):
+            if 'up' in args:
+                self.states[0]['State'] = 'running'
+                self.states[0]['Health'] = 'starting'
+                self.states[1]['State'] = 'running'
+                return ''
+            if 'ps' in args and self.states[0]['State'] == 'running':
+                ps_calls['n'] += 1
+                if ps_calls['n'] >= 2:
+                    self.states[0]['Health'] = 'healthy'
+            return orig_cli(*args, cwd=cwd, timeout=timeout, include_stderr=include_stderr)
+
+        orig_start = self.engine.start
+        orig_owned = self.engine.owned
+
+        def fake_start(sid, takeover=False, auto=False):
+            if sid == api_id:
+                app_started.append(self.engine.samples[comp_id]['status'])
+                self.engine.samples[api_id] = {'status': 'running'}
+                return
+            return orig_start(sid, takeover=takeover, auto=auto)
+
+        with patch('docker_services.compose_cli', side_effect=staged_cli), \
+                patch.object(self.engine, 'start', side_effect=fake_start), \
+                patch.object(self.engine, 'owned', side_effect=lambda s: object() if s['id'] == api_id and app_started else orig_owned(s)), \
+                patch('groups.time.monotonic', side_effect=[0, 1, 2, 3, 4, 5, 6]):
+            self.engine.group_action(gid, 'start')
+
+        self.assertEqual(app_started, ['running'])
+
+    def test_duplicate_validation_discovery_and_cli_safety(self):
+        self.register()
+        with self.assertRaises(ValueError):
+            self.register(name='중복', slot=1)
+
+        projects = self.engine.compose_projects()
+        self.assertEqual(projects[0]['name'], 'halla')
+        self.assertEqual(projects[0]['compose_file'], str(self.compose_file.resolve()))
+
+        # Missing file or wrong extension rejected
+        bad_txt = self.project_dir / 'notes.txt'
+        bad_txt.write_text('x', 'utf-8')
+        for bad in ('docker-compose.yml', str(self.project_dir / 'missing.yml'), str(bad_txt)):
+            with self.assertRaises(ValueError):
+                ComposeServiceInput(name='Bad', compose_file=bad, slot=2)
+
+        with patch('docker_services.subprocess.run', return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
+            self.assertEqual(compose_cli('-f', str(self.compose_file), 'up', '-d', cwd=str(self.project_dir)), 'ok')
+            self.assertEqual(run.call_args.args[0], ['docker', 'compose', '-f', str(self.compose_file), 'up', '-d'])
+            self.assertEqual(run.call_args.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertNotIn('shell', run.call_args.kwargs)
 
 
 if __name__ == '__main__':

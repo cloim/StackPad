@@ -29,7 +29,7 @@ import psutil
 from pydantic import BaseModel, Discriminator, Field, Tag, field_validator, ConfigDict
 from groups import GroupManager, PAD_COLORS, nearest_color
 from padsets import Padsets
-from docker_services import DockerServices, DockerServiceInput, docker_cli, container_name
+from docker_services import DockerServices, DockerServiceInput, ComposeServiceInput, docker_cli, container_name
 from remote import LOCAL_KEYS, RemoteServices, RemoteSpec
 from scenes import SceneManager, SceneInput
 from schedules import ScheduleManager, ScheduleInput
@@ -115,12 +115,12 @@ def service_kind(value):
     return (value.get('kind') if isinstance(value, dict) else getattr(value, 'kind', None)) or 'local'
 
 
-AnyServiceInput = Annotated[Union[Annotated[ServiceInput, Tag('local')], Annotated[RemoteServiceInput, Tag('remote')], Annotated[DockerServiceInput, Tag('docker')]], Discriminator(service_kind)]
+AnyServiceInput = Annotated[Union[Annotated[ServiceInput, Tag('local')], Annotated[RemoteServiceInput, Tag('remote')], Annotated[DockerServiceInput, Tag('docker')], Annotated[ComposeServiceInput, Tag('compose')]], Discriminator(service_kind)]
 
 
 def replace_kind(service, data):
-    """Drop the other kind's settings when a service switches between local and remote."""
-    for key in (*LOCAL_KEYS, 'remote', 'container'):
+    """Drop the other kind's settings when a service switches between local, remote, docker and compose."""
+    for key in (*LOCAL_KEYS, 'remote', 'container', 'compose_file'):
         service.pop(key, None)
     service.update(data)
 
@@ -578,6 +578,10 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
                 data['container'] = docker_cli('inspect', '--format', '{{.Id}}', data['container']).strip()
                 if any(s.get('kind') == 'docker' and s.get('container') == data['container'] and s['id'] != service_id for s in self.config['services']):
                     raise ValueError('이미 등록된 컨테이너입니다.')
+            elif data['kind'] == 'compose':
+                normalized = os.path.normcase(data['compose_file'])
+                if any(s.get('kind') == 'compose' and os.path.normcase(s.get('compose_file', '')) == normalized and s['id'] != service_id for s in self.config['services']):
+                    raise ValueError('이미 등록된 Compose 파일입니다.')
             group = self.member_group(service_id) if service_id else None
             if group:
                 data['color'] = group['color']
@@ -589,7 +593,7 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             if service_id:
                 self.check_group_busy(service_id)
                 service = self.service(service_id)
-                if self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']):
+                if self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']) or (service.get('kind') == 'compose' and self.compose_state(service)['active']):
                     raise ValueError('서비스를 중지한 다음 설정을 변경해 주세요.')
                 replace_kind(service, data)
                 service.update(runtime=None, error='')
@@ -606,7 +610,7 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             if self.member_group(service_id):
                 raise ValueError('그룹 관리에서 구성을 분리한 다음 삭제해 주세요.')
             service = self.service(service_id)
-            if self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']):
+            if self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']) or (service.get('kind') == 'compose' and self.compose_state(service)['active']):
                 raise ValueError('서비스를 중지한 다음 삭제해 주세요.')
             self.config['services'].remove(service)
             self.pad_desired.pop(service_id, None)
@@ -627,14 +631,19 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
                 return self.remote_status(service_id) in ('running', 'starting', 'unhealthy')
             if service.get('kind') == 'docker':
                 return self.docker_state(service)['active']
+            if service.get('kind') == 'compose':
+                return self.compose_state(service)['active']
             return bool(self.owned(service))
 
     def status_of(self, service_id):
         with self.lock:
-            if self.is_remote_service(self.service(service_id)):
+            service = self.service(service_id)
+            if self.is_remote_service(service):
                 return self.remote_status(service_id)
-            if self.service(service_id).get('kind') == 'docker':
-                return self.docker_state(self.service(service_id))['status']
+            if service.get('kind') == 'docker':
+                return self.docker_state(service)['status']
+            if service.get('kind') == 'compose':
+                return self.compose_state(service)['status']
             return self.samples.get(service_id, {}).get('status')
 
     def local_ready(self, service, opener=None):
@@ -662,8 +671,11 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             self.start(service_id)
 
     def start(self, service_id, takeover=False, auto=False):
-        if self.service(service_id).get('kind') == 'docker':
+        kind = self.service(service_id).get('kind')
+        if kind == 'docker':
             return self.docker_action(service_id, 'start')
+        if kind == 'compose':
+            return self.compose_action(service_id, 'start')
         if self.is_remote(service_id):
             return self.remote_action(service_id, 'start')
         with self.lock:
@@ -730,7 +742,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
             if self.is_remote_service(service):
                 continue
             try:
-                running = self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active'])
+                running = self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']) or (service.get('kind') == 'compose' and self.compose_state(service)['active'])
                 if running:
                     self.stop(service['id'])
             except Exception as error:
@@ -739,8 +751,11 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
         return failed
 
     def stop(self, service_id):
-        if self.service(service_id).get('kind') == 'docker':
+        kind = self.service(service_id).get('kind')
+        if kind == 'docker':
             return self.docker_action(service_id, 'stop')
+        if kind == 'compose':
+            return self.compose_action(service_id, 'stop')
         if self.is_remote(service_id):
             return self.remote_action(service_id, 'stop')
         with self.lock:
@@ -826,7 +841,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                 if self.is_remote_service(service):
                     result.append({**self.remote_snapshot(service), 'desired': desired})
                     continue
-                if service.get('kind') == 'docker':
+                if service.get('kind') in ('docker', 'compose'):
                     result.append({**service, **self.samples.get(service['id'], {'status': 'checking', 'active': False, 'pid': None, 'uptime': 0}), 'busy': service['id'] in self.docker_busy, 'desired': desired})
                     continue
                 process = self.owned(service)
@@ -847,6 +862,8 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
 
     def logs_offset(self, service_id, file=None, offset=None):
         service = self.service(service_id)
+        if service.get('kind') == 'compose':
+            return self.compose_logs_offset(service, file, offset)
         if service.get('kind') == 'docker':
             cid = container_name(service['container'])
             if file != cid or not offset:
@@ -968,6 +985,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
             group = next((g for g in self.config.get('groups', []) if g['id'] == pad_id), None)
             members = [self.service(sid) for sid in group['member_ids']] if group else [self.service(pad_id)]
             folders = [s['cwd'] for s in members if s.get('kind', 'local') == 'local']
+            folders += [str(Path(s['compose_file']).parent) for s in members if s.get('kind') == 'compose' and s.get('compose_file')]
             if not folders:
                 raise ValueError('원격 서버 패드는 VS Code로 열 수 없습니다.')
         folders = [folder for folder in folders if Path(folder).is_dir()]
@@ -1031,6 +1049,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
             with self.lock:
                 services = [dict(s) for s in self.config['services'] if s.get('kind', 'local') == 'local']
                 containers = [dict(s) for s in self.config['services'] if s.get('kind') == 'docker']
+                composes = [dict(s) for s in self.config['services'] if s.get('kind') == 'compose']
                 owned = self.owned_pids()
             has_port = any(s.get('port') for s in services)
             actively_viewed = (self.events.subscribers > 0) or (time.time() - self.last_services_poll < 10)
@@ -1179,6 +1198,12 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                     current = next((s for s in self.config['services'] if s['id'] == service['id']), None)
                     if current and current.get('container') == service['container'] and current.get('kind') == 'docker' and service['id'] not in self.docker_busy:
                         self.samples[service['id']] = sample
+            for service in composes:
+                sample = self.compose_state(service)
+                with self.lock:
+                    current = next((s for s in self.config['services'] if s['id'] == service['id']), None)
+                    if current and current.get('compose_file') == service['compose_file'] and current.get('kind') == 'compose' and service['id'] not in self.docker_busy:
+                        self.samples[service['id']] = sample
             self.refresh_git_states()
             self.notify_services()
             now_wall = time.time()
@@ -1199,9 +1224,10 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
             with self.lock:
                 has_owned = any(self.owned(s) for s in self.config['services'])
                 docker_active = any(s.get('kind') == 'docker' and self.docker_state(s)['active'] for s in self.config['services'])
+                compose_active = any(s.get('kind') == 'compose' and self.samples.get(s['id'], {}).get('active') for s in self.config['services'])
                 has_restarts = any(r.get('next_at') for r in self.restarts.values())
                 busy = bool(self.group_operations) or has_restarts or (time.time() - self.last_activity < 15)
-            interval = 2 if (has_owned or docker_active or busy) else 10
+            interval = 2 if (has_owned or docker_active or compose_active or busy) else 10
             self.wake.wait(interval)
         self.git_pool.shutdown(wait=False, cancel_futures=True)
 

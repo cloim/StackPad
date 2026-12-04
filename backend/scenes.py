@@ -104,10 +104,8 @@ class SceneManager:
     def is_service_active(self, service: dict) -> bool:
         if self.owned(service):
             return True
-        if service.get('kind') == 'docker' and service.get('active'):
-            return True
-        if service.get('kind') == 'remote' and service.get('active'):
-            return True
+        if service.get('kind') in ('docker', 'compose', 'remote'):
+            return bool(self.active(service['id']))
         return False
 
     def scene_action(self, scene_id: str, action: Literal['start', 'stop']):

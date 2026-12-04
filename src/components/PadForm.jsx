@@ -1,6 +1,7 @@
 import React, { useId, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
 import { DockerFields } from './DockerFields.jsx';
+import { ComposeFields } from './ComposeFields.jsx';
 import { SelectControl } from './SelectControl.jsx';
 import { Tabs } from './Tabs.jsx';
 import { Modal } from './Modal/Modal.jsx';
@@ -12,7 +13,7 @@ import { t } from '../i18n.js';
 
 export function PadForm({ pad, preset, services, slot, padsetId = 'default', padsets = [], schedules = [], scenes = [], groups = [], api, colors, colorNames, local, defaultCwd = '', tools, onClose, onSaved, onError }) {
   const initialComponents = pad?.isGroup ? pad.members : pad ? [pad] : preset ? [preset] : [{ name: '', command: '', cwd: defaultCwd, port: '', health_url: '', restart_policy: 'never', restart_max: 3 }];
-  const [form, setForm] = useState({ environment: pad?.environment || 'development', name: pad?.name || preset?.name || '', color: pad?.color || colors.find(color => !services.some(s => s.color === color)) || colors[slot % colors.length], autostart: pad?.autostart || false, domain_url: pad?.domain_url || '', local_url: pad?.local_url || '', wait_ready: pad?.wait_ready || false, slot: pad?.slot ?? slot, padset_id: pad?.padset_id || padsetId, components: initialComponents.map(s => ({ ...(s.id ? { id: s.id } : {}), container: s.container || '', container_name: s.container_name || '', kind: s.kind || 'local', name: s.name, command: s.command || '', cwd: s.cwd || defaultCwd, port: s.port || '', health_url: s.health_url || '', restart_policy: s.restart_policy || 'never', restart_max: s.restart_max ?? 3, remote: s.remote || emptyRemote })) });
+  const [form, setForm] = useState({ environment: pad?.environment || 'development', name: pad?.name || preset?.name || '', color: pad?.color || colors.find(color => !services.some(s => s.color === color)) || colors[slot % colors.length], autostart: pad?.autostart || false, domain_url: pad?.domain_url || '', local_url: pad?.local_url || '', wait_ready: pad?.wait_ready || false, slot: pad?.slot ?? slot, padset_id: pad?.padset_id || padsetId, components: initialComponents.map(s => ({ ...(s.id ? { id: s.id } : {}), container: s.container || '', container_name: s.container_name || '', compose_file: s.compose_file || '', kind: s.kind || 'local', name: s.name, command: s.command || '', cwd: s.cwd || defaultCwd, port: s.port || '', health_url: s.health_url || '', restart_policy: s.restart_policy || 'never', restart_max: s.restart_max ?? 3, remote: s.remote || emptyRemote })) });
   const [automation, setAutomation] = useState(() => ({ scenes, schedules: schedules.filter(s => s.target_type === 'scene' || s.target_id === pad?.id) }));
   const initialAutomation = useRef(automation);
   const automationSaved = useRef({ scenes: new Map(scenes.map(s => [s.id, s])), schedules: new Map(automation.schedules.map(s => [s.id, s])), ids: new Map() });
@@ -51,6 +52,21 @@ export function PadForm({ pad, preset, services, slot, padsetId = 'default', pad
       };
     });
   };
+  const onComposeChange = (index, composeFile, projectObj) => {
+    if (readOnly || pending) return;
+    const projectName = projectObj?.name || '';
+    setForm(current => {
+      const target = current.components[index];
+      const nextName = target?.name ? target.name : projectName;
+      const nextComponents = current.components.map((c, i) => i === index ? { ...c, compose_file: composeFile, name: nextName } : c);
+      const shouldFillPadName = !current.name.trim();
+      return {
+        ...current,
+        name: shouldFillPadName && projectName ? projectName : current.name,
+        components: nextComponents
+      };
+    });
+  };
   const allRemote = displayed.every(c => c.kind === 'remote');
   const someRemote = displayed.some(c => c.kind === 'remote');
   async function save(event) {
@@ -63,7 +79,7 @@ export function PadForm({ pad, preset, services, slot, padsetId = 'default', pad
     try {
       const components = form.components.map(c => {
         const base = { ...(c.id ? { id: c.id } : {}), kind: c.kind, name: form.components.length === 1 ? form.name : c.name };
-        return c.kind === 'docker' ? { ...base, container: c.container } : c.kind === 'remote' ? { ...base, remote: c.remote } : { ...base, command: c.command, cwd: c.cwd, port: c.port ? Number(c.port) : null, health_url: c.health_url, restart_policy: c.restart_policy || 'never', restart_max: Number(c.restart_max ?? 3) };
+        return c.kind === 'docker' ? { ...base, container: c.container } : c.kind === 'compose' ? { ...base, compose_file: c.compose_file } : c.kind === 'remote' ? { ...base, remote: c.remote } : { ...base, command: c.command, cwd: c.cwd, port: c.port ? Number(c.port) : null, health_url: c.health_url, restart_policy: c.restart_policy || 'never', restart_max: Number(c.restart_max ?? 3) };
       });
       const payload = JSON.stringify({ ...form, autostart: allRemote ? false : form.autostart, components });
       const padId = pad?.id || savedPad.current?.id;
@@ -131,7 +147,7 @@ export function PadForm({ pad, preset, services, slot, padsetId = 'default', pad
           </div>}</div>
           {displayed.length > 1 && <label>{t('서비스 이름')}<input required readOnly={pending} maxLength={40} value={current.name} onChange={e => set('components', form.components.map((c, i) => i === index ? { ...c, name: e.target.value } : c))} placeholder={index === 0 ? t('예: 백엔드') : t('예: 프론트엔드')} /></label>}
           <KindSwitch kind={current.kind} local={local} docker={tools?.docker !== false} disabled={readOnly || pending} onChange={kind => patch(index, { kind })} />
-          {current.kind === 'docker' ? <DockerFields value={current.container || ''} containerName={current.container_name || current.name} readOnly={readOnly || pending} api={api} onChange={(containerId, containerObj) => onDockerChange(index, containerId, containerObj)} /> : current.kind === 'remote' ? <RemoteFields value={current.remote || emptyRemote} readOnly={readOnly || pending} api={api} onChange={remote => patch(index, { remote })} /> : <>
+          {current.kind === 'docker' ? <DockerFields value={current.container || ''} containerName={current.container_name || current.name} readOnly={readOnly || pending} api={api} onChange={(containerId, containerObj) => onDockerChange(index, containerId, containerObj)} /> : current.kind === 'compose' ? <ComposeFields value={current.compose_file || ''} readOnly={readOnly || pending} api={api} onChange={(composeFile, projectObj) => onComposeChange(index, composeFile, projectObj)} /> : current.kind === 'remote' ? <RemoteFields value={current.remote || emptyRemote} readOnly={readOnly || pending} api={api} onChange={remote => patch(index, { remote })} /> : <>
           <label>{t('실행 명령')}<textarea required readOnly={readOnly || pending} rows={2} maxLength={2000} value={current.command} onChange={e => set('components', form.components.map((c, i) => i === index ? { ...c, command: e.target.value } : c))} placeholder={t('예: uv run uvicorn main:app --port 8000')} /></label>
           <label>{t('작업 폴더')}<input required readOnly={readOnly || pending} value={current.cwd} onChange={e => set('components', form.components.map((c, i) => i === index ? { ...c, cwd: e.target.value } : c))} placeholder="C:\Users\me\my-app" /></label>
           <div className="flex gap-4 max-tablet:gap-3 [&>label:first-child]:w-[95px] [&>label:first-child]:shrink-0 max-tablet:[&>label:first-child]:w-[77px] [&>label:last-child]:min-w-0 [&>label:last-child]:flex-1 max-tablet:[&>label:last-child_input]:text-[11px]"><label><span>{t('포트')} <span className="optional">{t('선택')}</span></span><input type="number" readOnly={readOnly || pending} min={1} max={65535} value={current.port || ''} onChange={e => set('components', form.components.map((c, i) => i === index ? { ...c, port: e.target.value } : c))} /></label><label><span>{t('상태 확인 URL')} <span className="optional">{t('선택')}</span></span><input type="url" readOnly={pending} value={current.health_url} onChange={e => set('components', form.components.map((c, i) => i === index ? { ...c, health_url: e.target.value } : c))} placeholder="http://127.0.0.1:8000/health" /></label></div>

@@ -65,6 +65,41 @@ class TestScenes(unittest.TestCase):
         self.assertNotIn(sid, updated_scene['pad_ids'])
         self.assertIn('other-id', updated_scene['pad_ids'])
 
+    def test_scene_runs_compose_pad(self):
+        from unittest.mock import patch
+        from groups import PadInput
+        compose_file = self.temp_dir / 'docker-compose.yml'
+        compose_file.write_text('services:\n  db:\n    image: postgres:16\n', 'utf-8')
+        pid = self.engine.save_pad(PadInput(
+            name='Halla Compose',
+            slot=0,
+            components=[{'name': 'Halla Compose', 'kind': 'compose', 'compose_file': str(compose_file)}],
+        ))
+        scene = self.engine.save_scene(None, SceneInput(name='Infra', pad_ids=[pid]))
+        state = {'running': False}
+        actions = []
+
+        def fake_cli(*args, cwd=None, timeout=25, include_stderr=False):
+            if 'up' in args:
+                actions.append('up')
+                state['running'] = True
+                return ''
+            if 'stop' in args:
+                actions.append('stop')
+                state['running'] = False
+                return ''
+            if 'ps' in args:
+                import json
+                return json.dumps({'ID': 'c1', 'Name': 'db', 'Service': 'db', 'Project': 'halla', 'State': 'running' if state['running'] else 'exited', 'Health': '', 'ExitCode': 0, 'Status': 'Up 3 seconds' if state['running'] else 'Exited (0)', 'Publishers': []})
+            return ''
+
+        with patch('docker_services.compose_cli', side_effect=fake_cli):
+            self.engine._run_scene_action(scene, 'start')
+            self.assertTrue(state['running'])
+            self.engine._run_scene_action(scene, 'stop')
+            self.assertFalse(state['running'])
+        self.assertEqual(actions, ['up', 'stop'])
+
 
 if __name__ == '__main__':
     unittest.main()

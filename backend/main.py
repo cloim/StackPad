@@ -46,7 +46,7 @@ from system_metrics import SystemMetrics
 
 
 # Keep in step with package.json; tests/test_version.py checks it.
-VERSION = '1.1.51'
+VERSION = '1.1.52'
 TAILSCALE_CHECK_SECONDS = 60
 
 
@@ -80,7 +80,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                     except Exception as error:
                         logging.error('Group startup failed: %s', error)
             for service in list(engine.config['services']):
-                if service['id'] not in grouped and service['autostart'] and not engine.is_remote_service(service) and not engine.owned(service):
+                if service['id'] not in grouped and service['autostart'] and not engine.is_remote_service(service) and not engine.active(service['id']):
                     try:
                         engine.start(service['id'])
                     except Exception as error:
@@ -825,6 +825,10 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     @app.get('/api/docker/containers', dependencies=[Depends(authenticated)])
     def docker_containers():
         return {'containers': engine.docker_containers()}
+
+    @app.get('/api/docker/compose-projects', dependencies=[Depends(authenticated)])
+    def docker_compose_projects():
+        return {'projects': engine.compose_projects()}
 
     @app.post('/api/groups', dependencies=[Depends(authenticated)])
     def add_group(values: GroupInput):

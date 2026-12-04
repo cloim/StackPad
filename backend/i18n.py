@@ -10,14 +10,20 @@ EN = {
     '위젯을 다시 선택해 주세요.': 'Choose the widget again.',
     # Docker
     '도커 컨테이너 이름 또는 ID를 입력해 주세요.': 'Enter a Docker container name or ID.',
+    '존재하는 Docker Compose 파일(.yml, .yaml)의 전체 경로를 입력해 주세요.': 'Enter the full path of an existing Docker Compose file (.yml, .yaml).',
     'Docker 데몬 연결과 컨테이너 상태를 확인해 주세요.': 'Check the Docker daemon connection and the container state.',
+    'Docker 데몬 연결과 Compose 프로젝트 상태를 확인해 주세요.': 'Check the Docker daemon connection and the Compose project state.',
     '서비스 이름을 한 줄로 입력해 주세요.': 'Enter the service name on one line.',
     '제공된 패드 색상을 선택해 주세요.': 'Choose one of the pad colors.',
     'Docker 설치와 PATH 설정을 확인해 주세요.': 'Check that Docker is installed and on PATH.',
     'Docker 응답 시간이 초과되었습니다. 데몬 연결을 확인해 주세요.': 'Docker did not respond in time. Check the daemon connection.',
     '일시 정지된 컨테이너입니다.': 'The container is paused.',
+    '일시 정지된 컨테이너가 있습니다.': 'Some containers are paused.',
+    'Compose 파일을 찾을 수 없습니다.': 'Compose file not found.',
     '컨테이너 작업을 완료한 뒤 다시 시도해 주세요.': 'Wait for the container operation to finish, then try again.',
     '컨테이너 실행 결과를 확인해 주세요.': 'Check the container result.',
+    'Compose 실행 결과를 확인해 주세요.': 'Check the Compose result.',
+    '이미 등록된 Compose 파일입니다.': 'This Compose file is already registered.',
     # Engine
     '서비스를 찾을 수 없습니다.': 'Service not found.',
     '한 줄로 입력해 주세요.': 'Enter it on one line.',
@@ -190,7 +196,7 @@ EN = {
     '여러 구성을 가진 패드는 --json으로 구성을 지정해 주세요.': 'Set the components of a pad with several components with --json.',
     '패드셋에 빈 슬롯이 없습니다.': 'The pad set has no free slot.',
     '--name으로 패드 이름을 입력해 주세요.': 'Enter the pad name with --name.',
-    '--command, --container 또는 --json으로 구성을 입력해 주세요.': 'Enter the component with --command, --container or --json.',
+    '--command, --container, --compose 또는 --json으로 구성을 입력해 주세요.': 'Enter the component with --command, --container, --compose or --json.',
     # Flows and schedules
     '흐름 이름을 한 줄로 입력해 주세요.': 'Enter the flow name on one line.',
     '등록되지 않은 흐름입니다.': 'Flow not found.',
@@ -356,6 +362,7 @@ Single component options
   --port N                  Port to check; none clears it
   --health-url U            Local health check address
   --container NAME          Docker container
+  --compose FILE            Docker Compose file path (.yml, .yaml)
   --restart never|on-failure  Auto-restart policy on failure
   --restart-max N           Maximum restart attempts in 10 min (default 3)
 
