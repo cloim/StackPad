@@ -84,6 +84,7 @@ PAD_HELP = '''pad add, pad update 옵션
   --color C                 패드 색상
   --autostart / --no-autostart       Windows 시작 시 실행
   --wait-ready / --no-wait-ready     그룹 시작 때 구성마다 준비 확인
+  --wait-ready-timeout N             준비 확인 제한 시간(초, 5~600), none이면 기본값
   --domain-url U, --local-url U      패드 메뉴의 열기 주소, 빈 값이면 지웁니다
 
 단일 구성 옵션
@@ -159,6 +160,7 @@ def parser():
         command.add_argument('--environment', choices=['development', 'production'])
         command.add_argument('--autostart', action=argparse.BooleanOptionalAction)
         command.add_argument('--wait-ready', action=argparse.BooleanOptionalAction)
+        command.add_argument('--wait-ready-timeout')
         command.add_argument('--domain-url')
         command.add_argument('--local-url')
         command.add_argument('--command')
@@ -305,7 +307,8 @@ def pad_input(engine, pad):
             component['port'] = component['port'] or None
             component['health_url'] = component['health_url'] or ''
     return {'name': source['name'], 'slot': source['slot'], 'padset_id': source['padset_id'], 'color': source.get('color', '#22c55e'),
-            'autostart': bool(source.get('autostart')), 'wait_ready': bool(source.get('wait_ready')), 'components': components,
+            'autostart': bool(source.get('autostart')), 'wait_ready': bool(source.get('wait_ready')),
+            'wait_ready_timeout': source.get('wait_ready_timeout'), 'components': components,
             'domain_url': source.get('domain_url', ''), 'local_url': source.get('local_url', ''), 'environment': source.get('environment', 'development')}
 
 
@@ -363,6 +366,15 @@ def pad_body(engine, args, context, base=None):
     for key in ('autostart', 'wait_ready', 'domain_url', 'local_url', 'environment'):
         if getattr(args, key) is not None:
             body[key] = getattr(args, key)
+    if args.wait_ready_timeout is not None:
+        raw_timeout = args.wait_ready_timeout.strip().lower()
+        if raw_timeout in ('', 'none'):
+            body['wait_ready_timeout'] = None
+        else:
+            try:
+                body['wait_ready_timeout'] = int(raw_timeout)
+            except ValueError as error:
+                raise ValueError('준비 확인 제한 시간은 5~600 사이 정수로 입력해 주세요.') from error
     local = {key: getattr(args, key) for key in ('command', 'cwd', 'port', 'health_url', 'restart_policy', 'restart_max') if getattr(args, key) is not None}
     if local or args.container is not None or args.compose_file is not None:
         components = body.get('components') or []

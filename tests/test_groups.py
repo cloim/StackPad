@@ -124,6 +124,18 @@ class GroupTests(unittest.TestCase):
         self.assertFalse(self.active)
         self.assertEqual(self.actions, [('stop', self.ids[0])])
 
+    def test_custom_wait_ready_timeout_overrides_default(self):
+        group = self.engine.group(self.group_id)
+        group['wait_ready'] = True
+        group['wait_ready_timeout'] = 90
+        def pending(sid, takeover=False):
+            self.active.add(sid)
+        with patch.object(self.engine, 'start', side_effect=pending), patch('groups.time.monotonic', side_effect=[0, 50, 91]):
+            with self.assertRaisesRegex(ValueError, '준비 확인'):
+                self.engine.group_action(self.group_id, 'start')
+        self.assertFalse(self.active)
+        self.assertEqual(self.actions, [('stop', self.ids[0])])
+
     def test_ready_member_allows_next_start(self):
         self.engine.group(self.group_id)['wait_ready'] = True
         self.engine.group_action(self.group_id, 'start')

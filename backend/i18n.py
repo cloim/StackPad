@@ -105,6 +105,7 @@ EN = {
     '{0}\n시작한 구성의 종료 상태를 확인해 주세요: {1}': '{0}\nCheck whether these started services stopped: {1}',
     '{0}: 실행이 종료되었습니다. 로그를 확인해 주세요.': '{0}: exited. Check the logs.',
     '{0}: 준비 확인 시간이 초과되었습니다.': '{0}: timed out waiting to be ready.',
+    '준비 확인 제한 시간은 5~600 사이 정수로 입력해 주세요.': 'Enter a ready timeout between 5 and 600 seconds.',
     # API
     '로그인해 주세요.': 'Please sign in.',
     '설정된 외부 주소로 접속해 주세요.': 'Open StackPad at its configured remote address.',

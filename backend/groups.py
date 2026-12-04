@@ -50,6 +50,7 @@ class GroupInput(BaseModel):
     padset_id: str = 'default'
     color: str = '#22c55e'
     wait_ready: bool = False
+    wait_ready_timeout: int | None = Field(default=None, ge=5, le=600)
     autostart: bool = False
     environment: Literal['development', 'production'] = 'development'
 
@@ -100,6 +101,7 @@ class PadInput(BaseModel):
     color: str = '#22c55e'
     autostart: bool = False
     wait_ready: bool = False
+    wait_ready_timeout: int | None = Field(default=None, ge=5, le=600)
     environment: Literal['development', 'production'] = 'development'
     components: list[ComponentInput] = Field(min_length=1, max_length=16)
     domain_url: str = Field(default='', max_length=1000)
@@ -268,7 +270,7 @@ class GroupManager:
                     for service, data in zip(old_services, validated):
                         service.update({key: data[key] for key in ('name', 'color', 'autostart', 'slot', 'padset_id', 'health_url', 'restart_policy', 'restart_max') if key in data})
                     target = old_group or old_services[0]
-                    target.update(name=values.name, color=values.color, autostart=values.autostart if old_group else validated[0]['autostart'], slot=values.slot, padset_id=values.padset_id, wait_ready=values.wait_ready, environment=values.environment, domain_url=values.domain_url, local_url=values.local_url)
+                    target.update(name=values.name, color=values.color, autostart=values.autostart if old_group else validated[0]['autostart'], slot=values.slot, padset_id=values.padset_id, wait_ready=values.wait_ready, wait_ready_timeout=values.wait_ready_timeout, environment=values.environment, domain_url=values.domain_url, local_url=values.local_url)
                     self.save()
                 except Exception:
                     self.config = previous
@@ -283,7 +285,7 @@ class GroupManager:
             group = None
             if len(prepared) > 1:
                 result_id = old_group['id'] if old_group else uuid.uuid4().hex
-                group = GroupInput(name=values.name, member_ids=[s['id'] for s in prepared], slot=values.slot, color=values.color, autostart=values.autostart, wait_ready=values.wait_ready, environment=values.environment).model_dump()
+                group = GroupInput(name=values.name, member_ids=[s['id'] for s in prepared], slot=values.slot, color=values.color, autostart=values.autostart, wait_ready=values.wait_ready, wait_ready_timeout=values.wait_ready_timeout, environment=values.environment).model_dump()
                 group['id'] = result_id
                 group['padset_id'] = values.padset_id
                 # Group management saves only GroupInput, so the links live outside it.
@@ -537,7 +539,8 @@ class GroupManager:
                         kind = self.service(sid).get('kind', 'local')
                     if hasattr(self, 'events'):
                         self.events.publish('progress', {'group_id': group_id, **prog})
-                    deadline = time.monotonic() + (60 if kind == 'compose' else 30)
+                    timeout = group.get('wait_ready_timeout') or (60 if kind == 'compose' else 30)
+                    deadline = time.monotonic() + timeout
                     next_probe = 0
                     while True:
                         if kind == 'compose':

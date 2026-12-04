@@ -250,6 +250,23 @@ class CommandLineApiTests(unittest.TestCase):
         self.assertEqual([c['kind'] for c in group['components']], ['compose', 'local'])
         self.assertEqual(group['components'][0]['compose_file'], str(compose.resolve()))
 
+    def test_wait_ready_timeout_cli_and_json(self):
+        group_body = {
+            'name': 'Timeout App',
+            'wait_ready': True,
+            'wait_ready_timeout': 90,
+            'components': [
+                {'kind': 'local', 'name': 'API', 'command': 'echo api', 'cwd': str(self.work), 'port': 8000},
+                {'kind': 'local', 'name': 'Web', 'command': 'echo web', 'cwd': str(self.work), 'port': 5173},
+            ],
+        }
+        group = self.ok('pad', 'add', '--json', '-', stdin=json.dumps(group_body))['pad']
+        self.assertEqual(self.ok('pad', 'show', group['id'])['input']['wait_ready_timeout'], 90)
+        self.ok('pad', 'update', group['id'], '--wait-ready-timeout', '120')
+        self.assertEqual(self.ok('pad', 'show', group['id'])['input']['wait_ready_timeout'], 120)
+        self.ok('pad', 'update', group['id'], '--wait-ready-timeout', 'none')
+        self.assertIsNone(self.ok('pad', 'show', group['id'])['input']['wait_ready_timeout'])
+
 
 if __name__ == '__main__':
     unittest.main()

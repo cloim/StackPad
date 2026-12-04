@@ -115,6 +115,8 @@ export default {
   '관리 엔진 시작 시 패드 자동 실행': 'Start this pad when the engine starts',
   ' (원격 서버 서비스 제외)': ' (except remote server services)',
   '앞 서비스가 정상 응답한 뒤 다음 서비스 실행': 'Start each service after the previous one responds',
+  '준비 확인 제한 시간(초)': 'Ready timeout (seconds)',
+  '비우면 기본값 (Compose 60초, 그 외 30초)': 'Leave empty for default (60s for Compose, 30s otherwise)',
   '서비스 {0}': 'Service {0}',
   '서비스 {0} 순서 앞으로': 'Move service {0} up',
   '서비스 {0} 순서 뒤로': 'Move service {0} down',
