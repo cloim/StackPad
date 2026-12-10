@@ -126,7 +126,7 @@ python scripts/build-android.py     # Android APK, ANDROID_HOME과 JAVA_HOME 필
 
 문구는 소스에 한국어로 쓰고 `src/locales/en.js`(화면)와 `backend/i18n.py`(엔진)에서 영어로 번역합니다.
 
-`v1.2.0` 같은 태그를 올리면 GitHub Actions가 설치 파일, 포터블 zip, 업데이트 파일과 서명된 APK를 빌드해 Releases에 게시합니다. `package.json`, `src-tauri/Cargo.toml`, `backend/main.py`의 버전을 함께 올려 주세요. `tests/test_version.py`가 확인합니다.
+릴리스는 개발 PC에서 게시합니다. `package.json`, `src-tauri/Cargo.toml`, `backend/main.py`의 버전을 함께 올리고(`tests/test_version.py`가 확인), `python scripts/build.py --installer`와 `python scripts/build-android.py`를 실행한 뒤 `python scripts/release.py --notes "..."`로 올립니다. 설치 파일, 포터블 zip, 업데이트 파일과 서명된 APK 중 하나라도 없으면 게시되지 않아요.
 
 ## 라이선스
 

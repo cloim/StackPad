@@ -16,6 +16,7 @@
 - `android/`, `src/`, `capacitor.config.json` 관련 검증과 릴리스는 `scripts/build-android.py`를 WMI 작업자로 실행합니다.
   - 디버그 빌드: `python scripts/build-android.py --test`
   - 서명 빌드 및 보관: `python scripts/build-android.py` (로컬 백업 키스토어 자동 적용 및 `release/StackPad-Android/StackPad.apk` 보관)
-  - 서명 빌드 및 GitHub Release 업로드: `python scripts/build-android.py --release`
-- 서명 키스토어는 로컬 안전 저장소(`%USERPROFILE%\.config\backups\stackpad-keys\`)를 자동으로 참조하며, GitHub CLI(`gh`)를 통해 태그 생성 및 릴리스 자산 업로드를 로컬에서 직접 완결합니다.
+- GitHub Release는 `scripts/release.py`로만 게시합니다. 모든 릴리스에는 `StackPad.apk`가 포함되어야 하므로 네이티브 변경이 없어도 APK를 같은 버전으로 빌드합니다.
+  - `scripts/build.py --installer`와 `scripts/build-android.py` 실행 후, 커밋을 푸시하고 `python scripts/release.py --notes "..."`를 실행합니다.
+- 서명 키스토어는 로컬 안전 저장소(`%USERPROFILE%\.config\backups\stackpad-keys\`)를 자동으로 참조하며, `scripts/release.py`가 GitHub CLI(`gh`)로 태그 생성 및 릴리스 자산 업로드를 로컬에서 직접 완결합니다.
 - 게시 후 Releases 자산과 버전, 서명을 확인한 다음 완료를 보고합니다.

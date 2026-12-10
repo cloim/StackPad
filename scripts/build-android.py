@@ -1,4 +1,4 @@
-"""Build and release the StackPad Android app (APK) from the local machine.
+"""Build the StackPad Android app (APK) from the local machine.
 
 Environment (falls back to local machine defaults when unset):
   ANDROID_HOME (or ANDROID_SDK_ROOT)  Android SDK folder (default: D:\\AndroidSDK)
@@ -7,11 +7,12 @@ Environment (falls back to local machine defaults when unset):
   STACKPAD_KEYSTORE_PASSWORD          its password
 
 Standard Pipeline:
-  [1/5] Web build (npm run build)
-  [2/5] Capacitor sync (npx cap sync android)
-  [3/5] Android build & sign (gradlew assembleRelease)
-  [4/5] Store artifact in release/
-  [5/5] GitHub Release upload (gh release create / upload) [when --release is specified]
+  [1/4] Web build (npm run build)
+  [2/4] Capacitor sync (npx cap sync android)
+  [3/4] Android build & sign (gradlew assembleRelease)
+  [4/4] Store artifact in release/
+
+Publishing is done by scripts/release.py, which attaches the APK together with the Windows files.
 
 Run inside a WMI worker; the Gradle build takes several minutes.
 """
@@ -88,59 +89,35 @@ def sync_version():
     return version
 
 
-def upload_to_github(version, artifact_path):
-    tag = f'v{version}'
-    print(f'[5/5] GitHub Release Upload: {tag} ({artifact_path})', flush=True)
-
-    # Check if release already exists
-    check = subprocess.run(['gh', 'release', 'view', tag], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8')
-    if check.returncode == 0:
-        print(f'Existing release found for {tag}. Uploading asset...', flush=True)
-        run(['gh', 'release', 'upload', tag, str(artifact_path), '--clobber'])
-    else:
-        print(f'Creating new release {tag}...', flush=True)
-        run([
-            'gh', 'release', 'create', tag, str(artifact_path),
-            '--title', f'StackPad {version}',
-            '--generate-notes',
-        ])
-    print(f'GitHub Release {tag} successfully updated.', flush=True)
-
-
 def main():
-    parser = argparse.ArgumentParser(description='Build and release StackPad Android APK locally.')
+    parser = argparse.ArgumentParser(description='Build the StackPad Android APK locally.')
     parser.add_argument('--out', default=str(ROOT / 'release/StackPad-Android'), help='folder for StackPad.apk')
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--test', action='store_true', help='emulator test build (VITE_ANDROID_TEST=1); never released')
-    mode.add_argument('--release', action='store_true', help='upload signed APK to GitHub Release via gh CLI')
+    parser.add_argument('--test', action='store_true', help='emulator test build (VITE_ANDROID_TEST=1); never released')
     args = parser.parse_args()
 
     env, sdk, signed = resolve_environment()
-    if args.release and not signed:
-        raise SystemExit('Cannot release an unsigned APK. Ensure keystore credentials are provided.')
-
     env.pop('VITE_ANDROID_TEST', None)
     if args.test:
         env['VITE_ANDROID_TEST'] = '1'
         signed = False
 
     version = sync_version()
-    print(f'=== StackPad Android Pipeline v{version} (signed={signed}, release={args.release}) ===', flush=True)
+    print(f'=== StackPad Android Pipeline v{version} (signed={signed}) ===', flush=True)
 
     npm, npx = ('npm.cmd', 'npx.cmd') if os.name == 'nt' else ('npm', 'npx')
 
-    # [1/5] Web Build
-    print('[1/5] Web Build (npm run build)...', flush=True)
+    # [1/4] Web Build
+    print('[1/4] Web Build (npm run build)...', flush=True)
     run([npm, 'run', 'build'], cwd=ROOT, env=env)
 
-    # [2/5] Capacitor Sync
-    print('[2/5] Capacitor Sync (npx cap sync android)...', flush=True)
+    # [2/4] Capacitor Sync
+    print('[2/4] Capacitor Sync (npx cap sync android)...', flush=True)
     run([npx, 'cap', 'sync', 'android'], cwd=ROOT, env=env)
 
-    # [3/5] Android Gradle Build & apksigner
+    # [3/4] Android Gradle Build & apksigner
     gradlew = ANDROID / ('gradlew.bat' if os.name == 'nt' else 'gradlew')
     task = 'assembleRelease' if signed else 'assembleDebug'
-    print(f'[3/5] Android Build ({task})...', flush=True)
+    print(f'[3/4] Android Build ({task})...', flush=True)
     run([gradlew, task, '--no-daemon'], cwd=ANDROID, env=env)
 
     variant = 'release' if signed else 'debug'
@@ -151,18 +128,12 @@ def main():
             print('Verifying APK signature...', flush=True)
             run([build_tools[-1], 'verify', '--print-certs', apk], env=env)
 
-    # [4/5] Store Artifact
+    # [4/4] Store Artifact
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     target = out / ('StackPad.apk' if signed else 'StackPad-debug.apk')
     shutil.copy2(apk, target)
-    print(f'[4/5] APK stored in: {target}', flush=True)
-
-    # [5/5] GitHub Release Upload
-    if args.release:
-        upload_to_github(version, target)
-    else:
-        print('[5/5] Skipped GitHub Release upload (use --release to upload).', flush=True)
+    print(f'[4/4] APK stored in: {target}', flush=True)
 
     print(f'Pipeline completed successfully: {target}', flush=True)
 

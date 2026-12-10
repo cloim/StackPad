@@ -131,7 +131,7 @@ To run against an isolated profile while using the installed engine's browser si
 
 After changing pad schedules or flow editing, run `npm run build` followed by `node scripts/pad-automation-ui-test.mjs` from the project root before delivering the change. The test requires the installed Playwright Chromium browser and uses a mock API without starting a server or changing engine data. Exit code 0 confirms draft saving, cancellation, retries, flow management, and mobile layout; failures save `.jobs/pad-automation-fail.png`. Inspect the failure, fix it, and rerun before delivery.
 
-Pushing a tag such as `v1.2.0` builds the installer, the portable zip, the updater files and the signed APK on GitHub Actions and publishes them to Releases. Keep the version in `package.json`, `src-tauri/Cargo.toml` and `backend/main.py` in step; `tests/test_version.py` checks them.
+Releases are published from the development PC. Raise the version in `package.json`, `src-tauri/Cargo.toml` and `backend/main.py` together (`tests/test_version.py` checks them), run `python scripts/build.py --installer` and `python scripts/build-android.py`, then publish with `python scripts/release.py --notes "..."`. It refuses to publish unless the installer, portable zip, updater files and signed APK are all present.
 
 ## License
 
