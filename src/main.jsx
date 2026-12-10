@@ -1047,7 +1047,10 @@ function App() {
     // A paired app shows the PC's screen, so compare against the installed APK version instead of APP_VERSION.
     // An APK too old to report its version is treated as outdated.
     if (!auth?.authenticated || !isNative) return;
-    Promise.all([appVersion(), fetch('https://api.github.com/repos/cloim/StackPad/releases/latest').then(response => response.json())]).then(([installed, release]) => {
+    // Not every release ships an APK, so compare with the newest release that has one.
+    Promise.all([appVersion(), fetch('https://api.github.com/repos/cloim/StackPad/releases?per_page=30').then(response => response.json())]).then(([installed, releases]) => {
+      const release = releases.find(item => !item.draft && !item.prerelease && item.assets.some(asset => asset.name === 'StackPad.apk'));
+      if (!release) return;
       const latest = String(release.tag_name || '').replace(/^v/, '');
       if (latest && isNewer(latest, installed || '0')) setNotice({ title: t('새 버전이 있어요'), message: t('StackPad {0}을 내려받을 수 있어요. 설치하면 지금 앱 위에 업데이트됩니다.', latest), link: release.html_url });
     }).catch(() => {});
