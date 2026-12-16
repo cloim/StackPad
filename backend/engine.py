@@ -1,6 +1,5 @@
 """Owned-process service supervisor. Windows launches are detached through WMI."""
 import base64
-from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict, deque
 import hashlib
 import json
@@ -11,7 +10,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -193,10 +191,6 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         self.desktop_exe = desktop_exe
         self.samples = {}
         self.externals = {}
-        self.git_states = {}
-        self.last_git_check = 0
-        self.git_futures = {}
-        self.git_pool = ThreadPoolExecutor(4, thread_name_prefix='git-status')
         self.group_operations = {}
         self.pad_desired = {}
         self.restarts = {}
@@ -788,51 +782,6 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
             self._last_unhealthy.discard(service_id)
             self.save()
 
-    def refresh_git_states(self):
-        now = time.monotonic()
-        with self.lock:
-            folders = {s['cwd'] for s in self.config['services']
-                       if s.get('kind', 'local') == 'local'
-                       and (self.member_group(s['id']) or s).get('environment', 'development') == 'development'}
-            for folder in self.git_states.keys() - folders:
-                self.git_states.pop(folder, None)
-            for folder, future in list(self.git_futures.items()):
-                if folder not in folders:
-                    if future.cancel():
-                        self.git_futures.pop(folder, None)
-                    self.git_states.pop(folder, None)
-            for folder, future in list(self.git_futures.items()):
-                if future.done():
-                    if folder in folders:
-                        try:
-                            self.git_states[folder] = future.result()
-                        except Exception:
-                            self.git_states[folder] = None
-                    self.git_futures.pop(folder, None)
-            if self.closed.is_set() or now - self.last_git_check < 10:
-                return
-            self.last_git_check = now
-            for folder in folders:
-                if folder not in self.git_futures:
-                    future = self.git_pool.submit(self._query_git_state, folder)
-                    self.git_futures[folder] = future
-                    future.add_done_callback(lambda _: self.wake.set())
-
-    @staticmethod
-    def _query_git_state(folder):
-        try:
-            # A descendant can retain a pipe handle after Git exits. File output
-            # keeps timeout cleanup from waiting forever for pipe reader threads.
-            with tempfile.TemporaryFile() as output:
-                status = subprocess.run(
-                    ['git', '--no-optional-locks', '-C', folder, 'status', '--porcelain', '--untracked-files=normal'],
-                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
-                    timeout=3, creationflags=0x08000000)
-                output.seek(0)
-                return ('dirty' if output.read(1) else 'clean') if status.returncode == 0 else None
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-
     def snapshot(self):
         with self.lock:
             result = []
@@ -857,7 +806,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                     status = 'error'
                 else:
                     status = 'stopped'
-                result.append({**{k: v for k, v in service.items() if k != 'runtime'}, **sample, 'git_state': self.git_states.get(service['cwd']) if (self.member_group(service['id']) or service).get('environment', 'development') == 'development' else None, 'status': status, 'desired': desired, 'pid': process.pid if process else None, 'external_pid': found['pid'] if found else None, 'active': bool(process), 'uptime': int(time.time() - process.create_time()) if process else 0})
+                result.append({**{k: v for k, v in service.items() if k != 'runtime'}, **sample, 'status': status, 'desired': desired, 'pid': process.pid if process else None, 'external_pid': found['pid'] if found else None, 'active': bool(process), 'uptime': int(time.time() - process.create_time()) if process else 0})
             return result
 
     def logs_offset(self, service_id, file=None, offset=None):
@@ -1204,7 +1153,6 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                     current = next((s for s in self.config['services'] if s['id'] == service['id']), None)
                     if current and current.get('compose_file') == service['compose_file'] and current.get('kind') == 'compose' and service['id'] not in self.docker_busy:
                         self.samples[service['id']] = sample
-            self.refresh_git_states()
             self.notify_services()
             now_wall = time.time()
             if self.last_history_tick == 0 or now_wall - self.last_history_tick >= 10:
@@ -1229,7 +1177,6 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                 busy = bool(self.group_operations) or has_restarts or (time.time() - self.last_activity < 15)
             interval = 2 if (has_owned or docker_active or compose_active or busy) else 10
             self.wake.wait(interval)
-        self.git_pool.shutdown(wait=False, cancel_futures=True)
 
     def service_history(self, pad_id):
         with self.lock:

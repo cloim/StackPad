@@ -90,14 +90,11 @@ function Logo({ small = false }) {
   return <div className={`grid shrink-0 grid-cols-2 ${small ? 'size-[22px] gap-0.5' : 'size-[30px] gap-[3px] max-tablet:size-6'}`} aria-hidden="true">{['#9caf9f', '#9eb4c3', '#b4a9c6', '#cbb493'].map(color => <span key={color} className="rounded-[3px]" style={{ background: color }} />)}</div>;
 }
 
-// Pad badges use one fixed palette: P/D for the environment and the Git state of the pad's folders.
+// Pad badges use one fixed palette: P/D for the environment.
 const padBadge = 'inline-block size-[8px] shrink-0 rounded-[4px] bg-(--badge-color) shadow-[0_0_3px_color-mix(in_srgb,var(--badge-color)_60%,transparent)]';
 const badgeColors = {
   production: { '--badge-color': '#35D982' },
   development: { '--badge-color': '#AFB1B2' },
-  clean: { '--badge-color': '#AFB1B2' },
-  dirty: { '--badge-color': '#DDB439' },
-  unknown: { '--badge-color': '#D65A5A' },
 };
 
 function DetailScroll({ children, role, id, ariaLabel, ariaLabelledBy }) {
@@ -586,10 +583,6 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
           progressPct = Math.round(((done + (phase === 'waiting' ? 0.5 : 0)) / total) * 100);
         }
         const errorLine = service.desired === 'running' ? (service.isGroup ? service.members : [service]).find(s => s.error_line)?.error_line : null;
-        const gitStates = (service.isGroup ? service.members : [service]).map(s => s.git_state);
-        const gitDirty = gitStates.includes('dirty');
-        const gitState = gitDirty ? 'dirty' : gitStates.includes('clean') ? 'clean' : 'unknown';
-        const gitLabel = gitDirty ? t('Git 변경 내역 있음') : gitStates.includes('clean') ? t('Git 변경 내역 없음') : t('Git 상태 확인 정보 없음');
         const lit = service.status === 'running' || service.status === 'starting';
         return (
             <div
@@ -640,11 +633,6 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
                             aria-label={service.environment === "production" ? t("운영용") : t("개발용")}
                             />
                         </Tooltip>
-                        {service.environment !== "production" && gitState !== 'clean' && (
-                            <Tooltip content={gitLabel} side="top">
-                                <span data-badge="git" className={padBadge} style={badgeColors[gitState]} role="img" aria-label={gitLabel} />
-                            </Tooltip>
-                        )}
                     </span>
                     {progressPct !== null && (
                         <div
