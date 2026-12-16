@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from engine import Engine, ServiceInput
 from groups import GroupInput, PadInput
 from padsets import PadsetInput, PadsetWidgetInput
-from docker_services import DockerServiceInput, ComposeServiceInput, docker_cli, compose_cli
+from docker_services import DockerServiceInput, ComposeServiceInput, DockerCliError, docker_cli, compose_cli
 
 
 class PadsetTests(unittest.TestCase):
@@ -199,6 +199,53 @@ class DockerTests(unittest.TestCase):
         for target in ('--help', 'x & calc', 'x\nname'):
             with self.assertRaises(ValueError):
                 DockerServiceInput(name='웹', container=target, slot=0)
+
+    def test_batch_docker_states_single_call_partial_missing_and_daemon_down(self):
+        ids = {'c1': '1' * 64, 'c2': '2' * 64, 'c3': '3' * 64}
+        services = [
+            {'id': 's1', 'kind': 'docker', 'container': ids['c1']},
+            {'id': 's2', 'kind': 'docker', 'container': ids['c2']},
+            {'id': 's3', 'kind': 'docker', 'container': ids['c3']},
+        ]
+        row1 = json.dumps({'id': ids['c1'], 'state': {'Running': True, 'ExitCode': 0, 'StartedAt': '2026-10-12T00:00:00Z'}, 'name': '/pg', 'ports': {'5432/tcp': None}})
+        row2 = json.dumps({'id': ids['c2'], 'state': {'Running': False, 'ExitCode': 0, 'StartedAt': '2026-10-12T00:00:00Z'}, 'name': '/trivy', 'ports': {}})
+        row3 = json.dumps({'id': ids['c3'], 'state': {'Running': True, 'ExitCode': 0, 'Health': {'Status': 'unhealthy'}, 'StartedAt': '2026-10-12T00:00:00Z'}, 'name': '/db', 'ports': {}})
+
+        calls = []
+        def all_ok(*args):
+            calls.append(args)
+            return '\n'.join([row1, row2, row3]) + '\n'
+
+        with patch('docker_services.docker_cli', side_effect=all_ok):
+            states = self.engine.docker_states(services)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], 'inspect')
+        self.assertEqual(list(calls[0][3:]), [ids['c1'], ids['c2'], ids['c3']])
+        self.assertEqual(states['s1']['status'], 'running')
+        self.assertEqual(states['s2']['status'], 'stopped')
+        self.assertEqual(states['s3']['status'], 'unhealthy')
+
+        calls.clear()
+        def partial_missing(*args):
+            calls.append(args)
+            raise DockerCliError('Docker 데몬 연결과 컨테이너 상태를 확인해 주세요.', stdout=row1 + '\n' + row3 + '\n', stderr='Error: No such container: ' + ids['c2'])
+
+        with patch('docker_services.docker_cli', side_effect=partial_missing):
+            states = self.engine.docker_states(services)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(states['s1']['status'], 'running')
+        self.assertEqual(states['s2']['status'], 'unreachable')
+        self.assertEqual(states['s3']['status'], 'unhealthy')
+
+        calls.clear()
+        def daemon_down(*args):
+            calls.append(args)
+            raise DockerCliError('Docker 데몬 연결과 컨테이너 상태를 확인해 주세요.', stdout='', stderr='error during connect')
+
+        with patch('docker_services.docker_cli', side_effect=daemon_down):
+            states = self.engine.docker_states(services)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([states[k]['status'] for k in ('s1', 's2', 's3')], ['unreachable', 'unreachable', 'unreachable'])
 
 
 class ComposeTests(unittest.TestCase):

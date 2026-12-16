@@ -672,7 +672,11 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
     @app.get('/api/services', dependencies=[Depends(authenticated)])
     def services():
-        engine.last_services_poll = time.time()
+        now = time.time()
+        was_idle = now - engine.last_services_poll >= 10
+        engine.last_services_poll = now
+        if was_idle:
+            engine.wake.set()
         return engine.services_payload()
 
     @app.get('/api/events')
@@ -722,6 +726,8 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                 yield f"id: {event_id}\nevent: settings\ndata: {payload_str}\n\n"
 
             queue, unsub = engine.events.register(active_topics)
+            if 'services' in active_topics:
+                engine.wake.set()
             try:
                 while True:
                     try:

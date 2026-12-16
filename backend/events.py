@@ -24,6 +24,10 @@ class EventHub:
         with self.lock:
             return len(self._subscribers)
 
+    def has_subscribers(self, topic: str) -> bool:
+        with self.lock:
+            return any(sub.topics is None or topic in sub.topics for sub in self._subscribers)
+
     def register(self, topics: set[str] | list[str] | None = None):
         loop = asyncio.get_running_loop()
         queue = asyncio.Queue(maxsize=64)

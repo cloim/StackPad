@@ -88,6 +88,13 @@ class ComposeServiceInput(BaseModel):
         return value
 
 
+class DockerCliError(ValueError):
+    def __init__(self, message, stdout='', stderr=''):
+        super().__init__(message)
+        self.stdout = stdout
+        self.stderr = stderr
+
+
 def docker_cli(*args):
     try:
         result = subprocess.run(['docker', 'container', *args], stdin=subprocess.DEVNULL,
@@ -98,7 +105,7 @@ def docker_cli(*args):
     except subprocess.TimeoutExpired:
         raise ValueError('Docker 응답 시간이 초과되었습니다. 데몬 연결을 확인해 주세요.') from None
     if result.returncode:
-        raise ValueError('Docker 데몬 연결과 컨테이너 상태를 확인해 주세요.')
+        raise DockerCliError('Docker 데몬 연결과 컨테이너 상태를 확인해 주세요.', stdout=result.stdout, stderr=result.stderr)
     return result.stdout + (result.stderr if args[0] == 'logs' else '')
 
 
@@ -160,6 +167,39 @@ def _estimate_uptime(status_text):
     return count * _UPTIME_UNITS.get(unit.lower(), 0)
 
 
+_DOCKER_INSPECT_FORMAT = '{"id":{{json .Id}},"state":{{json .State}},"name":{{json .Name}},"ports":{{json .NetworkSettings.Ports}}}'
+_DOCKER_UNREACHABLE_MESSAGE = 'Docker 데몬 연결과 컨테이너 상태를 확인해 주세요.'
+
+
+def _unreachable_docker_state():
+    return {'status': 'unreachable', 'active': False, 'pid': None, 'uptime': 0, 'message': _DOCKER_UNREACHABLE_MESSAGE}
+
+
+def _docker_state_from_info(info):
+    state = info['state']
+    ports = []
+    for exposed, bindings in (info['ports'] or {}).items():
+        values = [binding['HostPort'] for binding in bindings] if bindings else [exposed.split('/')[0]]
+        for value in values:
+            label = value + ('/udp' if exposed.endswith('/udp') else '')
+            if label not in ports:
+                ports.append(label)
+    active = bool(state.get('Running'))
+    status = 'running' if active else 'error' if state.get('ExitCode', 0) or state.get('Dead') else 'stopped'
+    # Docker keeps the last health result after a container exits, so it only counts while running.
+    if active and (state.get('Paused') or state.get('Health', {}).get('Status') == 'unhealthy'):
+        status = 'unhealthy'
+    elif state.get('Restarting') or state.get('Health', {}).get('Status') == 'starting':
+        status = 'starting'
+    uptime = 0
+    if active:
+        try:
+            uptime = max(0, int(datetime.now().timestamp() - datetime.fromisoformat(state['StartedAt'].replace('Z', '+00:00')).timestamp()))
+        except (ValueError, KeyError):
+            pass
+    return {'status': status, 'active': active, 'pid': None, 'uptime': uptime, 'container_name': info['name'].lstrip('/'), 'container_ports': ports, 'message': '일시 정지된 컨테이너입니다.' if state.get('Paused') else '', 'error': state.get('Error', '')}
+
+
 class DockerServices:
     def docker_containers(self):
         rows = [json.loads(line) for line in docker_cli('ls', '--all', '--no-trunc', '--format', '{{json .}}').splitlines() if line]
@@ -189,31 +229,75 @@ class DockerServices:
 
     def docker_state(self, service):
         try:
-            info = json.loads(docker_cli('inspect', '--format', '{"state":{{json .State}},"name":{{json .Name}},"ports":{{json .NetworkSettings.Ports}}}', container_name(service['container'])))
-            state = info['state']
-            ports = []
-            for exposed, bindings in (info['ports'] or {}).items():
-                values = [binding['HostPort'] for binding in bindings] if bindings else [exposed.split('/')[0]]
-                for value in values:
-                    label = value + ('/udp' if exposed.endswith('/udp') else '')
-                    if label not in ports:
-                        ports.append(label)
-            active = bool(state.get('Running'))
-            status = 'running' if active else 'error' if state.get('ExitCode', 0) or state.get('Dead') else 'stopped'
-            # Docker keeps the last health result after a container exits, so it only counts while running.
-            if active and (state.get('Paused') or state.get('Health', {}).get('Status') == 'unhealthy'):
-                status = 'unhealthy'
-            elif state.get('Restarting') or state.get('Health', {}).get('Status') == 'starting':
-                status = 'starting'
-            uptime = 0
-            if active:
-                try:
-                    uptime = max(0, int(datetime.now().timestamp() - datetime.fromisoformat(state['StartedAt'].replace('Z', '+00:00')).timestamp()))
-                except (ValueError, KeyError):
-                    pass
-            return {'status': status, 'active': active, 'pid': None, 'uptime': uptime, 'container_name': info['name'].lstrip('/'), 'container_ports': ports, 'message': '일시 정지된 컨테이너입니다.' if state.get('Paused') else '', 'error': state.get('Error', '')}
+            info = json.loads(docker_cli('inspect', '--format', _DOCKER_INSPECT_FORMAT, container_name(service['container'])))
+            return _docker_state_from_info(info)
         except (ValueError, KeyError, TypeError, AttributeError):
-            return {'status': 'unreachable', 'active': False, 'pid': None, 'uptime': 0, 'message': 'Docker 데몬 연결과 컨테이너 상태를 확인해 주세요.'}
+            return _unreachable_docker_state()
+
+    def docker_states(self, services):
+        if not services:
+            return {}
+        if len(services) == 1:
+            service = services[0]
+            return {service['id']: self.docker_state(service)}
+
+        results = {}
+        valid = []
+        for service in services:
+            try:
+                target = container_name(service['container'])
+            except ValueError:
+                results[service['id']] = _unreachable_docker_state()
+                continue
+            valid.append((service, target))
+
+        if not valid:
+            return results
+
+        targets = [target for _, target in valid]
+        partial = False
+        try:
+            output = docker_cli('inspect', '--format', _DOCKER_INSPECT_FORMAT, *targets)
+        except DockerCliError as error:
+            output = error.stdout or ''
+            partial = True
+        except ValueError:
+            output = ''
+            partial = True
+
+        try:
+            rows = _parse_json_rows(output) if output.strip() else []
+        except (ValueError, TypeError):
+            rows = []
+
+        by_id = {}
+        by_name = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            row_id = (row.get('id') or '').strip()
+            row_name = (row.get('name') or '').lstrip('/')
+            if row_id:
+                by_id[row_id] = row
+            if row_name:
+                by_name[row_name] = row
+
+        positional_ok = (not partial) and (len(rows) == len(valid)) and not by_id
+        for idx, (service, target) in enumerate(valid):
+            info = by_id.get(target) or by_name.get(target)
+            if info is None and len(target) >= 6:
+                info = next((row for rid, row in by_id.items() if rid.startswith(target)), None)
+            if info is None and positional_ok and isinstance(rows[idx], dict):
+                info = rows[idx]
+            if info is None:
+                results[service['id']] = _unreachable_docker_state()
+                continue
+            try:
+                results[service['id']] = _docker_state_from_info(info)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                results[service['id']] = _unreachable_docker_state()
+
+        return results
 
     def compose_state(self, service):
         raw_file = (service.get('compose_file') or '').strip()
@@ -354,6 +438,7 @@ class DockerServices:
                 raise ValueError('컨테이너 실행 결과를 확인해 주세요.')
             with self.lock:
                 self.samples[service_id] = sample
+                self._docker_fail_count = 0
                 if action == 'start' and service_id not in self.group_operations:
                     self.set_pad_desired(self.pad_id_for(service_id), 'running')
         finally:
@@ -382,6 +467,7 @@ class DockerServices:
                 raise ValueError('Compose 실행 결과를 확인해 주세요.')
             with self.lock:
                 self.samples[service_id] = sample
+                self._docker_fail_count = 0
                 if action == 'start' and service_id not in self.group_operations:
                     self.set_pad_desired(self.pad_id_for(service_id), 'running')
         finally:

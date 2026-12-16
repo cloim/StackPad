@@ -183,11 +183,12 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         self.lock = threading.RLock()
         self.events = EventHub()
         self.wake = threading.Event()
-        self.stats = {'listener_calls': 0, 'ticks': 0}
+        self.stats = {'listener_calls': 0, 'ticks': 0, 'docker_polls': 0}
         self.last_services_poll = 0
         self.last_activity = time.time()
         self._last_services_hash = None
         self.docker_busy = set()
+        self._docker_fail_count = 0
         self.desktop_exe = desktop_exe
         self.samples = {}
         self.externals = {}
@@ -591,6 +592,7 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
                     raise ValueError('서비스를 중지한 다음 설정을 변경해 주세요.')
                 replace_kind(service, data)
                 service.update(runtime=None, error='')
+                self.samples.pop(service_id, None)
                 self.forget_remote(service_id)
             else:
                 service = dict(data, id=uuid.uuid4().hex, runtime=None, error='')
@@ -956,10 +958,86 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                          creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP, close_fds=True)
         return folder
 
+    def is_actively_viewed(self, now=None):
+        now = time.time() if now is None else now
+        return self.events.has_subscribers('services') or (now - self.last_services_poll < 10)
+
+    def docker_poll_interval(self, actively_viewed, containers, composes):
+        if not containers and not composes:
+            return None
+        docker_ids = [s['id'] for s in (*containers, *composes)]
+        with self.lock:
+            if any(sid not in self.samples for sid in docker_ids):
+                return 0
+            samples = [self.samples[sid] for sid in docker_ids]
+            has_transition = any(s.get('status') == 'starting' for s in samples) or bool(self.group_operations)
+            has_active = any(s.get('active') for s in samples)
+            fail_count = self._docker_fail_count
+        if fail_count > 0:
+            cap = 30 if actively_viewed else 60
+            return min(cap, 10 * (2 ** (fail_count - 1)))
+        if has_transition:
+            return 2
+        if actively_viewed:
+            return 5
+        return 15 if has_active else 30
+
+    def poll_docker_services(self, containers, composes):
+        with self.lock:
+            busy = set(self.docker_busy)
+        poll_containers = [s for s in containers if s['id'] not in busy]
+        poll_composes = [s for s in composes if s['id'] not in busy]
+        if not poll_containers and not poll_composes:
+            return False
+
+        probed_statuses = []
+        if poll_containers:
+            states = self.docker_states(poll_containers)
+            for service in poll_containers:
+                sample = states.get(service['id'])
+                if sample is None:
+                    continue
+                probed_statuses.append(sample.get('status'))
+                with self.lock:
+                    current = next((s for s in self.config['services'] if s['id'] == service['id']), None)
+                    if current and current.get('container') == service['container'] and current.get('kind') == 'docker' and service['id'] not in self.docker_busy:
+                        self.samples[service['id']] = sample
+
+        for service in poll_composes:
+            raw_file = (service.get('compose_file') or '').strip()
+            file_exists = bool(raw_file) and Path(raw_file).is_file()
+            sample = self.compose_state(service)
+            if file_exists:
+                probed_statuses.append(sample.get('status'))
+            with self.lock:
+                current = next((s for s in self.config['services'] if s['id'] == service['id']), None)
+                if current and current.get('compose_file') == service['compose_file'] and current.get('kind') == 'compose' and service['id'] not in self.docker_busy:
+                    self.samples[service['id']] = sample
+
+        with self.lock:
+            if probed_statuses:
+                if all(status == 'unreachable' for status in probed_statuses):
+                    self._docker_fail_count += 1
+                else:
+                    self._docker_fail_count = 0
+            self.stats['docker_polls'] += 1
+        return True
+
+    def watch_interval(self):
+        with self.lock:
+            has_owned = any(self.owned(s) for s in self.config['services'])
+            docker_active = any(s.get('kind') == 'docker' and self.samples.get(s['id'], {}).get('active') for s in self.config['services'])
+            compose_active = any(s.get('kind') == 'compose' and self.samples.get(s['id'], {}).get('active') for s in self.config['services'])
+            has_restarts = any(r.get('next_at') for r in self.restarts.values())
+            busy = bool(self.group_operations) or has_restarts or (time.time() - self.last_activity < 15)
+        return 2 if (has_owned or docker_active or compose_active or busy) else 10
+
     def watch(self):
         opener = build_opener(ProxyHandler({}))
         last_purge = time.time()
         last_listeners_time = 0
+        last_docker_poll = 0.0
+        was_actively_viewed = False
         cached_ports = {}
         while not self.closed.is_set():
             self.wake.clear()
@@ -1001,8 +1079,8 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                 composes = [dict(s) for s in self.config['services'] if s.get('kind') == 'compose']
                 owned = self.owned_pids()
             has_port = any(s.get('port') for s in services)
-            actively_viewed = (self.events.subscribers > 0) or (time.time() - self.last_services_poll < 10)
             now = time.time()
+            actively_viewed = self.is_actively_viewed(now)
             if has_port and (actively_viewed or now - last_listeners_time >= 10):
                 try:
                     ports = self.listeners()
@@ -1141,18 +1219,20 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                             self.samples[service['id']] = {'status': sample_status, 'memory': round(memory, 1), 'cpu': round(cpu, 1), 'message': message, '_cpu_time': cpu_time, '_sample_time': now}
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
-            for service in containers:
-                sample = self.docker_state(service)
+            now_docker = time.time()
+            became_viewed = actively_viewed and not was_actively_viewed
+            if became_viewed:
                 with self.lock:
-                    current = next((s for s in self.config['services'] if s['id'] == service['id']), None)
-                    if current and current.get('container') == service['container'] and current.get('kind') == 'docker' and service['id'] not in self.docker_busy:
-                        self.samples[service['id']] = sample
-            for service in composes:
-                sample = self.compose_state(service)
-                with self.lock:
-                    current = next((s for s in self.config['services'] if s['id'] == service['id']), None)
-                    if current and current.get('compose_file') == service['compose_file'] and current.get('kind') == 'compose' and service['id'] not in self.docker_busy:
-                        self.samples[service['id']] = sample
+                    self._docker_fail_count = 0
+            docker_interval = self.docker_poll_interval(actively_viewed, containers, composes)
+            if docker_interval is not None and (
+                docker_interval == 0
+                or (became_viewed and now_docker - last_docker_poll >= 2)
+                or now_docker - last_docker_poll >= docker_interval
+            ):
+                if self.poll_docker_services(containers, composes):
+                    last_docker_poll = time.time()
+            was_actively_viewed = actively_viewed
             self.notify_services()
             now_wall = time.time()
             if self.last_history_tick == 0 or now_wall - self.last_history_tick >= 10:
@@ -1169,13 +1249,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                             c = 0.0
                             m = 0.0
                         self.history.setdefault(sid, deque(maxlen=60)).append((c, m))
-            with self.lock:
-                has_owned = any(self.owned(s) for s in self.config['services'])
-                docker_active = any(s.get('kind') == 'docker' and self.docker_state(s)['active'] for s in self.config['services'])
-                compose_active = any(s.get('kind') == 'compose' and self.samples.get(s['id'], {}).get('active') for s in self.config['services'])
-                has_restarts = any(r.get('next_at') for r in self.restarts.values())
-                busy = bool(self.group_operations) or has_restarts or (time.time() - self.last_activity < 15)
-            interval = 2 if (has_owned or docker_active or compose_active or busy) else 10
+            interval = self.watch_interval()
             self.wake.wait(interval)
 
     def service_history(self, pad_id):
