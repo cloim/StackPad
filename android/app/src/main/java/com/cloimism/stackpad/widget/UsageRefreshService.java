@@ -49,7 +49,7 @@ public class UsageRefreshService extends Service {
         Context app = getApplicationContext();
         WORK.execute(() -> {
             try {
-                UsageRefreshWorker.refreshFromTap(app);
+                UsageRefreshWorker.refreshFromTap(app, true);
             } finally {
                 UsageWidgetProvider.tapFinished();
                 stopSelf(startId);

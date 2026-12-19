@@ -2,17 +2,32 @@ package com.cloimism.stackpad.widget;
 
 import static org.junit.Assert.*;
 
+import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.os.SystemClock;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.RemoteViews;
+import android.widget.TextView;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
+import com.cloimism.stackpad.MainActivity;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStreamReader;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -76,9 +91,66 @@ public class UsageWidgetTest {
             RemoteViews revoked = (RemoteViews) render.invoke(null, context, false);
             InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
                 View view = revoked.apply(context, new FrameLayout(context));
-                assertEquals(View.VISIBLE, view.findViewById(com.cloimism.stackpad.R.id.empty).getVisibility());
+                TextView empty = view.findViewById(com.cloimism.stackpad.R.id.empty);
+                assertEquals(View.VISIBLE, empty.getVisibility());
+                assertEquals("fixture-revoked", empty.getText().toString());
                 assertEquals(View.GONE, view.findViewById(com.cloimism.stackpad.R.id.rows).getVisibility());
             });
+            store.connect("fixture", "fixture-token", "https://example.com");
+            store.saveProblem("fixture-network-error");
+            RemoteViews failed = (RemoteViews) render.invoke(null, context, false);
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> {
+                View view = failed.apply(context, new FrameLayout(context));
+                TextView empty = view.findViewById(com.cloimism.stackpad.R.id.empty);
+                assertEquals(View.VISIBLE, empty.getVisibility());
+                assertEquals("fixture-network-error", empty.getText().toString());
+            });
         } finally { store.clear(); }
+    }
+
+    @Test public void foregroundTapAcceptsSlowUsageResponse() throws Exception {
+        var instrumentation = InstrumentationRegistry.getInstrumentation();
+        Context context = instrumentation.getTargetContext();
+        Activity activity = instrumentation.startActivitySync(new Intent(context, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        instrumentation.waitForIdleSync();
+        WidgetStore store = new WidgetStore(context);
+        ExecutorService serverThread = Executors.newSingleThreadExecutor();
+        String usage = "{\"providers\":[{\"name\":\"Fixture\"}]}";
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            server.setSoTimeout(5000);
+            store.clear();
+            store.connect("fixture", "fixture-token", "http://localhost:" + server.getLocalPort());
+            Future<?> response = serverThread.submit(() -> {
+                try (Socket client = server.accept()) {
+                    client.setSoTimeout(5000);
+                    BufferedReader request = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII));
+                    assertEquals("GET /api/widget/usage?refresh=1 HTTP/1.1", request.readLine());
+                    for (String line = request.readLine(); line != null && !line.isEmpty(); line = request.readLine()) { }
+                    // Antigravity's collector has a 10-second subprocess timeout. The old 8-second read timed out here.
+                    Thread.sleep(9500);
+                    String http = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                            + usage.length() + "\r\nConnection: close\r\n\r\n" + usage;
+                    client.getOutputStream().write(http.getBytes(StandardCharsets.US_ASCII));
+                }
+                return null;
+            });
+            Method render = UsageWidgetProvider.class.getDeclaredMethod("render", Context.class, boolean.class);
+            render.setAccessible(true);
+            RemoteViews remote = (RemoteViews) render.invoke(null, context, false);
+            instrumentation.runOnMainSync(() -> assertTrue(remote.apply(activity, new FrameLayout(activity)).performClick()));
+            response.get(15, TimeUnit.SECONDS);
+            long deadline = SystemClock.elapsedRealtime() + 4000;
+            while ((store.usage() == null || store.refreshingSince() != 0) && SystemClock.elapsedRealtime() < deadline) {
+                Thread.sleep(50);
+            }
+            assertEquals(usage, store.usage());
+            assertNull(store.problem());
+            assertEquals(0, store.refreshingSince());
+        } finally {
+            serverThread.shutdownNow();
+            store.clear();
+            instrumentation.runOnMainSync(activity::finish);
+        }
     }
 }

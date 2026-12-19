@@ -29,9 +29,11 @@ public class UsageRefreshWorker extends Worker {
     private static final String PERIODIC = "stackpad-usage-periodic";
     private static final String NOW = "stackpad-usage-now";
     private static final String TAG = "StackPadWidget";
+    private static final int READ_TIMEOUT_MS = 20000;
+    private static final int RECEIVER_READ_TIMEOUT_MS = 8000;
     /** Pauses before the second and third attempt; a short pause is enough for transient glitches. */
     private static final long[] RETRY_DELAYS = {2000, 4000};
-    /** A tap retries once inside its broadcast; two attempts stay well inside the 60 second receiver limit. */
+    /** A tap retries once after a short pause. */
     private static final long[] TAP_RETRY_DELAYS = {1000};
 
     public UsageRefreshWorker(@NonNull Context context, @NonNull WorkerParameters parameters) {
@@ -60,10 +62,10 @@ public class UsageRefreshWorker extends Worker {
     }
 
     /**
-     * A tap fetches inside the click broadcast, skipping the WorkManager queue and the engine's 60 second cache.
-     * It never hands off to WorkManager, which defers work for a widget-only app by minutes or hours.
+     * A tap skips the WorkManager queue and requests fresh usage from the engine.
+     * The foreground service can wait for upstream collectors that take longer than the broadcast fallback allows.
      */
-    static void refreshFromTap(Context context) {
+    static void refreshFromTap(Context context, boolean foregroundService) {
         WidgetStore store = new WidgetStore(context);
         if (store.token() == null) {
             UsageWidgetProvider.renderAll(context);
@@ -71,8 +73,9 @@ public class UsageRefreshWorker extends Worker {
         }
         store.markRefreshing(true);
         UsageWidgetProvider.renderAll(context);
+        int readTimeout = foregroundService ? READ_TIMEOUT_MS : RECEIVER_READ_TIMEOUT_MS;
         try {
-            for (int attempt = 0; !fetch(context, store, true, attempt == TAP_RETRY_DELAYS.length, () -> false); attempt++) {
+            for (int attempt = 0; !fetch(context, store, true, readTimeout, attempt == TAP_RETRY_DELAYS.length, () -> false); attempt++) {
                 Thread.sleep(TAP_RETRY_DELAYS[attempt]);
             }
         } catch (InterruptedException error) {
@@ -92,7 +95,7 @@ public class UsageRefreshWorker extends Worker {
             if (store.token() == null) return Result.success();
             store.markRefreshing(true);
             UsageWidgetProvider.renderAll(context);
-            for (int attempt = 0; !fetch(context, store, false, attempt == RETRY_DELAYS.length, this::isStopped); attempt++) {
+            for (int attempt = 0; !fetch(context, store, false, READ_TIMEOUT_MS, attempt == RETRY_DELAYS.length, this::isStopped); attempt++) {
                 Thread.sleep(RETRY_DELAYS[attempt]);
                 if (isStopped()) break;
             }
@@ -106,13 +109,13 @@ public class UsageRefreshWorker extends Worker {
     }
 
     /** Returns false for a transient network failure that should be retried; the message is shown only on the last attempt. */
-    private static boolean fetch(Context context, WidgetStore store, boolean refresh, boolean lastAttempt, BooleanSupplier stopped) {
+    private static boolean fetch(Context context, WidgetStore store, boolean refresh, int readTimeout, boolean lastAttempt, BooleanSupplier stopped) {
         HttpURLConnection connection = null;
         try {
             connection = (HttpURLConnection) new URL(store.origin() + "/api/widget/usage" + (refresh ? "?refresh=1" : "")).openConnection();
             // Waking the mobile radio and opening the tunnel's TLS session often takes more than 3 seconds.
             connection.setConnectTimeout(refresh ? 6000 : 10000);
-            connection.setReadTimeout(refresh ? 8000 : 20000);
+            connection.setReadTimeout(readTimeout);
             connection.setInstanceFollowRedirects(false);
             connection.setRequestProperty("Accept", "application/json");
             // The engine answers in this language, so provider messages match the phone.

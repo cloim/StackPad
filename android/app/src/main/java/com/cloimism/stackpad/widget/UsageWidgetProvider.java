@@ -65,7 +65,7 @@ public class UsageWidgetProvider extends AppWidgetProvider {
         PendingResult result = goAsync();
         TAPS.execute(() -> {
             try {
-                UsageRefreshWorker.refreshFromTap(app);
+                UsageRefreshWorker.refreshFromTap(app, false);
             } finally {
                 tapFinished();
                 result.finish();
@@ -113,7 +113,7 @@ public class UsageWidgetProvider extends AppWidgetProvider {
         } catch (Exception ignored) {
             providers = null;
         }
-        if (store.token() == null) problem = problem != null ? problem : context.getString(R.string.widget_connects_after_sign_in);
+        if (store.token() == null && problem == null) problem = context.getString(R.string.widget_sign_in);
         // There is no title row, so a dot marks values that could not be refreshed.
         views.setViewVisibility(R.id.status_dot, problem != null && providers != null ? View.VISIBLE : View.GONE);
         // An empty list means AI usage is turned off on the PC.
@@ -124,7 +124,8 @@ public class UsageWidgetProvider extends AppWidgetProvider {
         // The spinner replaces the placeholder text so the two do not overlap.
         views.setViewVisibility(R.id.empty, (providers == null || off) && !refreshing ? View.VISIBLE : View.GONE);
         views.setViewVisibility(R.id.rows, providers == null || off ? View.GONE : View.VISIBLE);
-        views.setTextViewText(R.id.empty, context.getString(store.token() == null ? R.string.widget_sign_in : off ? R.string.widget_usage_off : R.string.widget_loading));
+        views.setTextViewText(R.id.empty, problem != null ? problem
+                : context.getString(off ? R.string.widget_usage_off : R.string.widget_loading));
         String prefix = detailed ? "" : "c_";
         for (int row = 0; row < ROWS; row++) renderRow(context, views, prefix, detailed, row, providers == null ? null : providers.optJSONObject(row));
         return views;
