@@ -3,16 +3,17 @@ import { chromium, expect } from '@playwright/test';
 // Run against the production assets served by scripts/padsets-ui-worker.py.
 // The shared tray stylesheet is extracted before the main modal stylesheet by Vite.
 const base = 'http://127.0.0.1:48743';
+const session = process.env.STACKPAD_TEST_SESSION || 'stackpad-ui-test-session';
 const browser = await chromium.launch({ headless: true });
 let page, padId;
 try {
   page = await browser.newPage({ locale: 'ko-KR' });
   await page.context().addInitScript(({ origin, value }) => {
     if (location.origin === origin && !localStorage.getItem('stackpad_session')) localStorage.setItem('stackpad_session', value);
-  }, { origin: new URL(base).origin, value: 'stackpad-ui-test-session' });
+  }, { origin: new URL(base).origin, value: session });
   await page.goto(base);
   const response = await page.request.post(`${base}/api/pads`, {
-    headers: { Origin: base },
+    headers: { Origin: base, 'X-StackPad-Session': session },
     data: { name: '모달 검증', slot: 1, components: [
       { kind: 'local', name: 'postgres', command: 'echo fixture', cwd: process.cwd() },
       { kind: 'local', name: 'redis', command: 'echo fixture', cwd: process.cwd() },

@@ -65,7 +65,7 @@ try {
   await expect(form).toHaveCount(0);
   expect(calls.pads).toHaveLength(1);
   expect(calls.pads[0]).toMatchObject({ name: 'SampleApp', slot: 1, components: [{ command: candidate.command, cwd: candidate.cwd, port: 8765, health_url: candidate.health_url }] });
-  await expect(page.getByRole('button', { name: 'SampleApp 실행', exact: true })).toContainText('외부 실행');
+  await expect(page.getByRole('button', { name: 'SampleApp 실행', exact: true }).getByRole('img', { name: '외부 실행' })).toBeVisible();
 
   await page.getByRole('button', { name: '등록 추천', exact: true }).click();
   await panel.getByRole('button', { name: 'SampleApp 숨기기', exact: true }).click();

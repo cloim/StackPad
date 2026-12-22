@@ -2,6 +2,7 @@ import { chromium, expect } from '@playwright/test';
 import fs from 'node:fs/promises';
 
 const base = 'http://127.0.0.1:48743';
+const session = process.env.STACKPAD_TEST_SESSION || 'stackpad-ui-test-session';
 const browser = await chromium.launch({ headless: true });
 const page = await browser.newPage({ locale: 'ko-KR' });
 const errors = [];
@@ -9,14 +10,14 @@ page.on('pageerror', error => errors.push(error.message));
 try {
   await page.context().addInitScript(({ origin, value }) => {
     if (location.origin === origin && !localStorage.getItem('stackpad_session')) localStorage.setItem('stackpad_session', value);
-  }, { origin: new URL(base).origin, value: process.env.STACKPAD_TEST_SESSION || 'stackpad-ui-test-session' });
+  }, { origin: new URL(base).origin, value: session });
   const request = async (path, data) => {
-    const response = await page.request.post(`${base}/api${path}`, { headers: { origin: base }, data });
+    const response = await page.request.post(`${base}/api${path}`, { headers: { origin: base, 'X-StackPad-Session': session }, data });
     expect(response.ok(), await response.text()).toBe(true);
     return response.json();
   };
   const target = await request('/padsets', { name: '이동 대상' });
-  const settings = await (await page.request.get(`${base}/api/settings`)).json();
+  const settings = await (await page.request.get(`${base}/api/settings`, { headers: { 'X-StackPad-Session': session } })).json();
   for (const count of [1, 2]) {
     const name = count === 1 ? '마지막 단일 패드' : '마지막 통합 패드';
     await request('/pads', { name, slot: 0, components: Array.from({ length: count }, (_, i) => ({ name: `구성 ${i}`, command: 'echo fixture', cwd: settings.data_dir })) });
@@ -65,7 +66,7 @@ try {
   await expect(editor.getByRole('button', { name: '저장', exact: true })).toBeEnabled();
   await editor.getByRole('button', { name: '저장', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  const state = await (await page.request.get(`${base}/api/services`)).json();
+  const state = await (await page.request.get(`${base}/api/services`, { headers: { 'X-StackPad-Session': session } })).json();
   const moved = state.services.find(service => service.id === running.id);
   expect(moved.padset_id).toBe(target.id);
   expect(moved.slot).toBe(2);

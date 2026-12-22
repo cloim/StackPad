@@ -15,8 +15,11 @@ const page = await context.newPage();
 const errors = [];
 page.on('pageerror', error => errors.push(error.message));
 const ids = [];
+async function cleanUp() {
+  for (const id of ids.splice(0)) { try { await request(`/services/${id}/stop`); await request(`/services/${id}`, undefined, 'DELETE'); } catch (error) { console.error('Cleanup:', error.message); } }
+}
 async function request(endpoint, body, method = 'POST') {
-  const result = await context.request.fetch(`${base}/api${endpoint}`, { method, headers: { Origin: base }, data: body });
+  const result = await context.request.fetch(`${base}/api${endpoint}`, { method, headers: { Origin: base, 'X-StackPad-Session': session }, data: body });
   if (!result.ok()) throw new Error(`${endpoint}: ${await result.text()}`);
   return result.json();
 }
@@ -94,6 +97,8 @@ try {
   await page.getByRole('button', { name: '취소', exact: true }).click();
   await page.getByRole('button', { name: '테스트 API 종료', exact: true }).click();
   await expect(page.getByRole('button', { name: '테스트 API 실행', exact: true })).toBeEnabled({ timeout: 15000 });
+  // Signing out ends the session that the clean-up needs, so stop the servers first.
+  await cleanUp();
   await page.getByRole('button', { name: '환경 설정', exact: true }).click();
   await page.getByRole('tab', { name: '계정', exact: true }).click();
   await page.getByRole('button', { name: '로그아웃', exact: true }).click();
@@ -102,6 +107,6 @@ try {
   if (errors.length) throw new Error(`Browser errors: ${errors.join('; ')}`);
   console.log('UI PASS: sign-in screen, editor, pad start/stop, logs, routing, drag, 390px mobile, logout; browser errors=0');
 } finally {
-  for (const id of ids) { try { await request(`/services/${id}/stop`); await request(`/services/${id}`, undefined, 'DELETE'); } catch (error) { console.error('Cleanup:', error.message); } }
+  await cleanUp();
   await browser.close();
 }

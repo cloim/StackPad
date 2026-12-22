@@ -6,7 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
-const work = await fs.mkdtemp(path.join(os.tmpdir(), 'stackpad-remote-ui-'));
+// The engine refuses data folders that other users can write to, which includes some %TEMP% folders.
+// Each run clears the last one and leaves its screenshots for inspection.
+const work = path.join(os.homedir(), '.stackpad-remote-ui-test');
+await fs.rm(work, { recursive: true, force: true });
+await fs.mkdir(work);
 const shots = process.argv[2] || work;
 const python = path.join(root, '.venv', 'Scripts', 'python.exe');
 const state = path.join(work, 'ssh');
@@ -19,7 +23,7 @@ const port = 48735;
 const base = `http://127.0.0.1:${port}`;
 const session = 'stackpad-ui-test-session';
 spawnSync(python, [path.join(root, 'scripts', 'ui_session.py'), path.join(work, 'data'), session], { stdio: 'ignore' });
-const engine = spawn(python, [path.join(root, 'backend', 'main.py'), '--data-dir', path.join(work, 'data'), '--port', String(port), '--web-dir', path.join(root, 'dist')], {
+const engine = spawn(python, [path.join(root, 'backend', 'main.py'), '--data-dir', path.join(work, 'data'), '--port', String(port), '--web-dir', path.join(root, 'dist'), '--no-tailnet'], {
   cwd: root, stdio: 'ignore', windowsHide: true,
   env: { ...process.env, STACKPAD_SSH: fakeSsh, STACKPAD_SSH_CONFIG: path.join(work, 'ssh_config'), FAKE_SSH_STATE: state },
 });
@@ -60,11 +64,11 @@ try {
 
   const pad = page.getByRole('button', { name: '주문 API 실행' });
   await expect(pad).toContainText('app');
-  await expect(pad).toContainText('중지됨', { timeout: 10000 });
+  await expect(pad.getByRole('img', { name: '중지됨' })).toBeVisible({ timeout: 10000 });
   await pad.click();
   const running = page.getByRole('button', { name: '주문 API 종료' });
-  await expect(running).toContainText(/시작 중|실행 중/, { timeout: 15000 });
-  await expect(running).toContainText('실행 중', { timeout: 15000 });
+  await expect(running.getByRole('img', { name: /시작 중|실행 중/ })).toBeVisible({ timeout: 15000 });
+  await expect(running.getByRole('img', { name: '실행 중' })).toBeVisible({ timeout: 15000 });
 
   // The menu has no VS Code entry and the detail shows host, last command and remote logs.
   await page.getByRole('button', { name: '주문 API 메뉴' }).click();
@@ -88,7 +92,7 @@ try {
   await page.getByLabel('systemd 서비스 이름').fill('nas-app');
   await page.getByRole('button', { name: '명령 채우기' }).click();
   await page.getByRole('button', { name: '저장' }).click();
-  await expect(page.getByRole('button', { name: 'NAS 실행' })).toContainText('중지됨', { timeout: 15000 });
+  await expect(page.getByRole('button', { name: 'NAS 실행' }).getByRole('img', { name: '중지됨' })).toBeVisible({ timeout: 15000 });
   await page.getByRole('button', { name: 'NAS 메뉴' }).click();
   await page.getByRole('menuitem', { name: '상세' }).click();
   await expect(page.getByRole('dialog')).toContainText('연결 실패', { timeout: 15000 });
@@ -98,7 +102,7 @@ try {
 
   // Stopping runs the stop command.
   await running.click();
-  await expect(page.getByRole('button', { name: '주문 API 실행' })).toContainText('중지됨', { timeout: 15000 });
+  await expect(page.getByRole('button', { name: '주문 API 실행' }).getByRole('img', { name: '중지됨' })).toBeVisible({ timeout: 15000 });
   const calls = await fs.readFile(path.join(state, 'calls.log'), 'utf8');
   for (const expected of ['app\ttrue', 'app\tsudo systemctl start order-api', 'app\tsudo systemctl stop order-api', 'app\tjournalctl -u order-api -n 300 --no-pager']) {
     if (!calls.includes(expected)) throw new Error(`missing ssh call: ${expected}`);
@@ -133,9 +137,10 @@ try {
   });
   await page.reload();
   await page.getByRole('button', { name: '웹앱 메뉴' }).click();
-  // Away from this PC a development pad has no address to open.
-  await expect(page.getByRole('menuitem', { name: '브라우저에서 열기' })).toHaveCount(0);
-  await page.keyboard.press('Escape');
+  // Away from this PC the same pad opens its domain address.
+  await page.evaluate(() => { window.__opened = []; window.open = url => { window.__opened.push(url); return null; }; });
+  await page.getByRole('menuitem', { name: '브라우저에서 열기' }).click();
+  expect(await page.evaluate(() => window.__opened)).toEqual(['https://webapp.example.com/']);
   await page.getByRole('button', { name: '주문 API 메뉴' }).click();
   await page.getByRole('menuitem', { name: '설정' }).click();
   await page.getByRole('tab', { name: '서비스', exact: true }).click();

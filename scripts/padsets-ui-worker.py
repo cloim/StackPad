@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import contextlib
+import shutil
 from pathlib import Path
 import uvicorn
 
@@ -14,6 +15,9 @@ import ui_session
 
 running = False
 container_id = 'a' * 64
+# The engine refuses folders that other users can write to, which includes some %TEMP% folders.
+# Tests end this worker by force, so each run clears what the last one left.
+WORK = Path.home() / '.stackpad-ui-test'
 
 
 def docker(*args):
@@ -38,8 +42,10 @@ if __name__ == '__main__':
     docker_services.docker_cli = docker
     engine.docker_cli = docker
     main.collect_usage = lambda **kwargs: []
+    shutil.rmtree(WORK, ignore_errors=True)
+    WORK.mkdir(exist_ok=True)
     with contextlib.ExitStack() as stack:
-        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix='stackpad-padsets-ui-'))
+        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix='stackpad-padsets-ui-', dir=WORK))
         ui_session.seed(directory)
-        main.select_folder = lambda current: stack.enter_context(tempfile.TemporaryDirectory(prefix='stackpad-selected-'))
+        main.select_folder = lambda current: stack.enter_context(tempfile.TemporaryDirectory(prefix='stackpad-selected-', dir=WORK))
         uvicorn.run(main.create_app(directory, Path(__file__).resolve().parents[1] / 'dist'), host='127.0.0.1', port=48743)

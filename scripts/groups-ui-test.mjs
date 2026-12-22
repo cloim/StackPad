@@ -47,7 +47,7 @@ try {
   await page.goto('http://stackpad.test/');
   await expect(page.locator('[data-pads]>[data-pad-wrap],[data-pads]>[data-empty-slot]')).toHaveCount(16);
   await expect(page.locator('[data-pad-status]')).toHaveCount(2);
-  await expect(page.getByRole('button', { name: 'Shop 종료', exact: true })).toContainText('일부 실행');
+  await expect(page.getByRole('button', { name: 'Shop 종료', exact: true }).getByRole('img', { name: '일부 실행' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Shop 종료', exact: true }).locator('[data-pad-port] span')).toHaveText(['Shop 백엔드 :8000', 'Shop 프론트엔드 :8001']);
   await expect(page.getByRole('button', { name: '패드 2 서비스 등록', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Shop 메뉴', exact: true }).click();
@@ -87,12 +87,12 @@ try {
   await expect(page.getByRole('dialog', { name: '패드 설정', exact: true }).getByRole('note')).toContainText('실행 중인 패드');
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: 'Shop 종료', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Shop 실행', exact: true })).toContainText('중지됨');
+  await expect(page.getByRole('button', { name: 'Shop 실행', exact: true }).getByRole('img', { name: '중지됨' })).toBeVisible();
   await page.getByRole('button', { name: 'Shop 실행', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Shop 종료', exact: true })).toContainText('실행 중');
+  await expect(page.getByRole('button', { name: 'Shop 종료', exact: true }).getByRole('img', { name: '실행 중' })).toBeVisible();
   await page.screenshot({ path: '.jobs/groups-mobile.png' });
   services[1].status = 'unhealthy';
-  await expect(page.getByRole('button', { name: 'Shop 종료', exact: true })).toContainText('응답 이상');
+  await expect(page.getByRole('button', { name: 'Shop 종료', exact: true }).getByRole('img', { name: '응답 이상' })).toBeVisible();
   await page.getByRole('button', { name: 'Shop 종료', exact: true }).click();
   await page.setViewportSize({ width: 1280, height: 930 });
   await page.screenshot({ path: '.jobs/groups-desktop.png' });

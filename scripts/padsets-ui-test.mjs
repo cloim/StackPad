@@ -44,7 +44,7 @@ try {
   await screenshot('settings-general-mobile');
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.getByRole('tab', { name: '일반', exact: true }).press('ArrowRight');
-  await expect(page.getByRole('heading', { name: '흐름 관리' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '등록 추천 스캔 폴더' })).toBeVisible();
   await page.getByRole('tab', { name: '패드셋', exact: true }).click();
   await page.getByLabel('새 패드셋 이름').fill('개발');
   await page.getByRole('button', { name: '추가', exact: true }).click();
@@ -113,16 +113,18 @@ try {
   await expect(page.getByRole('tab', { name: '도커 셋', exact: true })).toHaveAttribute('aria-selected', 'true');
   await expect(page.getByRole('button', { name: '도커 API 실행', exact: true })).toBeVisible();
   // A slot occupied in another set remains a valid empty destination in this set.
-  const dataDirectory = (await (await page.request.get(`${base}/api/settings`)).json()).data_dir;
-  const otherPad = await page.request.post(`${base}/api/services`, { headers: { origin: base }, data: { name: '다른 셋 서비스', command: 'echo fixture', cwd: dataDirectory, slot: 1, padset_id: 'default' } });
+  const dataDirectory = (await (await page.request.get(`${base}/api/settings`, { headers: { 'X-StackPad-Session': session } })).json()).data_dir;
+  const otherPad = await page.request.post(`${base}/api/services`, { headers: { origin: base, 'X-StackPad-Session': session }, data: { name: '다른 셋 서비스', command: 'echo fixture', cwd: dataDirectory, slot: 1, padset_id: 'default' } });
   expect(otherPad.ok()).toBe(true);
-  const otherTouchPad = await page.request.post(`${base}/api/services`, { headers: { origin: base }, data: { name: '다른 셋 서비스 2', command: 'echo fixture', cwd: dataDirectory, slot: 2, padset_id: 'default' } });
+  const otherTouchPad = await page.request.post(`${base}/api/services`, { headers: { origin: base, 'X-StackPad-Session': session }, data: { name: '다른 셋 서비스 2', command: 'echo fixture', cwd: dataDirectory, slot: 2, padset_id: 'default' } });
   expect(otherTouchPad.ok()).toBe(true);
   await page.reload();
   await dragTo(page, page.getByRole('button', { name: '도커 API 자리 이동', exact: true }), page.getByRole('button', { name: '패드 2 서비스 등록', exact: true }));
   await expect(page.getByRole('button', { name: '패드 1 서비스 등록', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '패드 2 서비스 등록', exact: true })).toHaveCount(0);
   await expect(page.getByRole('dialog')).toHaveCount(0);
+  // The handle stays locked until the previous move is saved.
+  await expect(page.getByRole('button', { name: '도커 API 자리 이동', exact: true })).toBeEnabled();
   const moveHandle = await page.getByRole('button', { name: '도커 API 자리 이동', exact: true }).boundingBox();
   const emptyTarget = await page.getByRole('button', { name: '패드 3 서비스 등록', exact: true }).boundingBox();
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: moveHandle.x + moveHandle.width / 2, y: moveHandle.y + moveHandle.height / 2 }] });
