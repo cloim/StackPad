@@ -16,7 +16,7 @@ import remote
 from engine import Engine, RemoteServiceInput, ServiceInput
 from groups import PadInput
 from main import create_app
-from auth_helper import sign_in
+from auth_helper import remove_folder, sign_in
 
 FAKE = [getattr(sys, '_base_executable', sys.executable), str(Path(__file__).with_name('fake_ssh.py'))]
 
@@ -28,7 +28,7 @@ def spec(host='app', **values):
 class RemoteTestCase(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory(prefix='stackpad-remote-')
-        self.addCleanup(self.folder.cleanup)
+        self.addCleanup(remove_folder, self.folder)
         self.state = Path(self.folder.name) / 'ssh'
         self.state.mkdir()
         self.ssh_config = Path(self.folder.name) / 'ssh_config'

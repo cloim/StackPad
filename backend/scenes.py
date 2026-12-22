@@ -1,7 +1,8 @@
 """Scenes allow starting and stopping multiple pads across padsets in order."""
+import re
 import threading
 import uuid
-from typing import Literal
+from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -9,7 +10,14 @@ class SceneInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
     name: str = Field(min_length=1, max_length=40)
     color: str = '#10b981'
-    pad_ids: list[str] = Field(default_factory=list, max_length=16)
+    pad_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(default_factory=list, max_length=16)
+
+    @field_validator('color')
+    @classmethod
+    def hex_color(cls, value):
+        if not re.fullmatch(r'#[0-9a-fA-F]{6}', value):
+            raise ValueError('흐름 색상을 확인해 주세요.')
+        return value
 
     @field_validator('name')
     @classmethod
@@ -110,6 +118,10 @@ class SceneManager:
 
     def scene_action(self, scene_id: str, action: Literal['start', 'stop']):
         scene = self.get_scene(scene_id)
+        with self.lock:
+            if scene_id in self.scene_progress:
+                raise ValueError('이 흐름을 처리하고 있습니다. 완료 후 다시 시도해 주세요.')
+            self.scene_progress[scene_id] = self._scene_step(scene, action)
         thread = threading.Thread(
             target=self._run_scene_action,
             args=(scene, action),
@@ -120,6 +132,10 @@ class SceneManager:
         thread.start()
         return {'ok': True, 'scene_id': scene_id, 'action': action}
 
+    @staticmethod
+    def _scene_step(scene, action):
+        return {'done': 0, 'total': len(scene.get('pad_ids', [])), 'current_id': None, 'phase': 'starting' if action == 'start' else 'stopping'}
+
     def _run_scene_action(self, scene: dict, action: Literal['start', 'stop']):
         scene_id = scene['id']
         scene_name = scene['name']
@@ -128,12 +144,7 @@ class SceneManager:
             pad_ids.reverse()
 
         total = len(pad_ids)
-        self.scene_progress[scene_id] = {
-            'done': 0,
-            'total': total,
-            'current_id': None,
-            'phase': 'starting' if action == 'start' else 'stopping'
-        }
+        self.scene_progress[scene_id] = self._scene_step(scene, action)
         self.events.publish('progress', {'scene_id': scene_id, **self.scene_progress[scene_id]})
 
         try:
@@ -179,7 +190,7 @@ class SceneManager:
                         )
         finally:
             self.scene_progress.pop(scene_id, None)
-            self.events.publish('progress', {'scene_id': scene_id, 'done': total, 'total': total, 'finished': True})
+            self.events.publish('progress', {'scene_id': scene_id, 'phase': 'finished', 'done': total, 'total': total, 'current_id': None})
             self.notify_services()
 
     def get_pad_name(self, pad_id: str) -> str:

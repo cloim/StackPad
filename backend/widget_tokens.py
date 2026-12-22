@@ -7,6 +7,8 @@ import time
 import uuid
 from pathlib import Path
 
+from atomic_file import write_text
+
 MAX_DEVICES = 20
 
 
@@ -34,9 +36,7 @@ class WidgetTokens:
         return Path(self.data_dir()) / 'widget-tokens.json'
 
     def save(self):
-        temporary = self.path.with_suffix('.tmp')
-        temporary.write_text(json.dumps(self.records, ensure_ascii=False), 'utf-8')
-        temporary.replace(self.path)
+        write_text(self.path, json.dumps(self.records, ensure_ascii=False))
 
     def issue(self, name, device=None, email=None):
         token = secrets.token_urlsafe(32)

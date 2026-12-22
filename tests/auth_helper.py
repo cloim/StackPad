@@ -1,5 +1,6 @@
 """Sign test clients in without Google: the engine trusts its own session store."""
 import secrets
+import time
 
 OWNER = 'owner@example.com'
 
@@ -12,6 +13,16 @@ def sign_in(app, client, email=OWNER, kind='browser', name=''):
     app.state.sessions.create(credential, email, kind, name)
     client.headers['X-StackPad-Session'] = credential
     return credential
+
+
+def remove_folder(folder):
+    """Clean up a TemporaryDirectory. Under load Windows keeps files of an ended process open for a moment."""
+    for _ in range(20):
+        try:
+            return folder.cleanup()
+        except PermissionError:
+            time.sleep(.25)
+    folder.cleanup()
 
 
 def sign_desktop_request(request):

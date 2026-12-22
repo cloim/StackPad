@@ -10,6 +10,7 @@ from auth_helper import sign_desktop_request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from main import create_app, VERSION
+import cli
 from groups import PAD_COLORS
 
 
@@ -266,6 +267,11 @@ class CommandLineApiTests(unittest.TestCase):
         self.assertEqual(self.ok('pad', 'show', group['id'])['input']['wait_ready_timeout'], 120)
         self.ok('pad', 'update', group['id'], '--wait-ready-timeout', 'none')
         self.assertIsNone(self.ok('pad', 'show', group['id'])['input']['wait_ready_timeout'])
+
+
+class ErrorTextTests(unittest.TestCase):
+    def test_failure_without_a_message_names_the_error(self):
+        self.assertEqual(cli.message(TimeoutError(), 'ko'), 'TimeoutError')
 
 
 if __name__ == '__main__':

@@ -179,7 +179,19 @@ def tailnet_url(host, members, local_url):
 
 
 class GroupManager:
+    def pad_members(self, pad_id):
+        with self.lock:
+            group = next((g for g in self.config.get('groups', []) if g['id'] == pad_id), None)
+            return list(group['member_ids']) if group else [pad_id]
+
+    def active_containers(self, service_ids):
+        """Ids of the Docker and Compose services that run now. Call it before taking the engine lock: Docker may be slow."""
+        with self.lock:
+            services = [dict(s) for s in self.config['services'] if s['id'] in service_ids]
+        return {s['id'] for s in services if (s.get('kind') == 'docker' and self.docker_state(s)['active']) or (s.get('kind') == 'compose' and self.compose_state(s)['active'])}
+
     def delete_pad(self, pad_id):
+        containers = self.active_containers(self.pad_members(pad_id))
         with self.lock:
             group = next((g for g in self.config.get('groups', []) if g['id'] == pad_id), None)
             ids = group['member_ids'] if group else [pad_id]
@@ -188,7 +200,7 @@ class GroupManager:
             for sid in ids:
                 self.check_group_busy(sid)
                 service = self.service(sid)
-                if self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']) or (service.get('kind') == 'compose' and self.compose_state(service)['active']):
+                if self.owned(service) or sid in containers:
                     raise ValueError('패드를 중지한 다음 삭제해 주세요.')
             previous = copy.deepcopy(self.config)
             try:
@@ -200,23 +212,22 @@ class GroupManager:
                 raise
             self.pad_desired.pop(pad_id, None)
             for sid in ids:
-                self.pad_desired.pop(sid, None)
-                self.samples.pop(sid, None)
-                self.forget_remote(sid)
-                if hasattr(self, 'clean_scenes_for_pad'):
-                    self.clean_scenes_for_pad(sid)
-                if hasattr(self, 'clean_schedules_for_target'):
-                    self.clean_schedules_for_target(sid)
-            if hasattr(self, 'clean_scenes_for_pad'):
-                self.clean_scenes_for_pad(pad_id)
-            if hasattr(self, 'clean_schedules_for_target'):
-                self.clean_schedules_for_target(pad_id)
+                self.forget_service(sid)
+                self.clean_scenes_for_pad(sid)
+                self.clean_schedules_for_target(sid)
+            self.clean_scenes_for_pad(pad_id)
+            self.clean_schedules_for_target(pad_id)
 
     def save_pad(self, values, pad_id=None, metadata_only=False):
         # Import after engine module initialization; reuse the existing command validation.
         from engine import RemoteServiceInput, ServiceInput
         from docker_services import DockerServiceInput, ComposeServiceInput
         from remote import LOCAL_KEYS
+        from docker_services import docker_cli
+        # Docker can take seconds to answer, so ask it before taking the engine lock.
+        running_containers = self.active_containers(self.pad_members(pad_id)) if pad_id else set()
+        container_ids = {name: docker_cli('inspect', '--format', '{{.Id}}', name).strip()
+                         for name in {DockerServiceInput.target(c.container) for c in values.components if c.kind == 'docker'}}
         with self.lock:
             self.padset(values.padset_id)
             old_group = next((g for g in self.config.get('groups', []) if g['id'] == pad_id), None)
@@ -227,7 +238,8 @@ class GroupManager:
             running = False
             for service in old_services:
                 self.check_group_busy(service['id'])
-                if self.active(service['id']) or service['id'] in self.externals or self.samples.get(service['id'], {}).get('status') == 'restarting':
+                active = service['id'] in running_containers if service.get('kind') in ('docker', 'compose') else self.active(service['id'])
+                if active or service['id'] in self.externals or self.samples.get(service['id'], {}).get('status') == 'restarting':
                     running = True
             if any(s['padset_id'] == values.padset_id and s['slot'] == values.slot and s['id'] not in old_ids for s in self.config['services']):
                 raise ValueError('이 패드에는 이미 서비스가 등록되어 있습니다.')
@@ -242,8 +254,7 @@ class GroupManager:
                     validated.append(RemoteServiceInput(name=c.name, remote=c.remote, slot=values.slot, color=values.color).model_dump())
                 elif c.kind == 'docker':
                     data = DockerServiceInput(name=c.name, container=c.container, slot=values.slot, color=values.color, autostart=values.autostart, padset_id=values.padset_id).model_dump()
-                    from docker_services import docker_cli
-                    data['container'] = docker_cli('inspect', '--format', '{{.Id}}', data['container']).strip()
+                    data['container'] = container_ids[data['container']]
                     if any(s.get('kind') == 'docker' and s.get('container') == data['container'] and s['id'] not in old_ids for s in self.config['services']) or any(s.get('container') == data['container'] for s in validated):
                         raise ValueError('이미 등록된 컨테이너입니다.')
                     validated.append(data)
@@ -304,9 +315,14 @@ class GroupManager:
             except Exception:
                 self.config = previous
                 raise
+            kept_ids = {s['id'] for s in prepared}
             for sid in old_ids:
-                self.samples.pop(sid, None)
-                self.forget_remote(sid)
+                if sid in kept_ids:
+                    self.samples.pop(sid, None)
+                    self._external_checks.pop(sid, None)
+                    self.forget_remote(sid)
+                else:
+                    self.forget_service(sid)
             return result_id
 
     def set_pad_color(self, pad_id, color):
@@ -429,13 +445,16 @@ class GroupManager:
     def check_group_busy(self, service_id):
         if service_id in self.docker_busy:
             raise ValueError('컨테이너 작업을 완료한 뒤 다시 시도해 주세요.')
-        owner = self.group_operations.get(service_id)
-        if owner is not None and owner != threading.get_ident():
+        me = threading.get_ident()
+        if self.group_operations.get(service_id, me) != me:
             raise ValueError('그룹 작업이 진행 중입니다. 완료 후 다시 시도해 주세요.')
+        if self.local_busy.get(service_id, me) != me:
+            raise ValueError('실행이나 종료를 처리하고 있습니다. 완료 후 다시 시도해 주세요.')
 
     def save_group(self, values, group_id=None):
+        data = values.model_dump()
+        containers = self.active_containers([*data['member_ids'], *self.pad_members(group_id)]) if group_id else set()
         with self.lock:
-            data = values.model_dump()
             self.padset(data['padset_id'])
             if any(self.service(sid)['padset_id'] != data['padset_id'] for sid in data['member_ids']):
                 raise ValueError('같은 패드셋의 구성으로 패드를 만들어 주세요.')
@@ -444,7 +463,7 @@ class GroupManager:
             for sid in affected:
                 service = self.service(sid)
                 self.check_group_busy(sid)
-                if old and (self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']) or (service.get('kind') == 'compose' and self.compose_state(service)['active'])):
+                if old and (self.owned(service) or sid in containers):
                     raise ValueError('그룹을 중지한 다음 구성을 변경해 주세요.')
                 other = self.member_group(sid)
                 if other and other['id'] != group_id:
@@ -471,12 +490,13 @@ class GroupManager:
             return result
 
     def dissolve_group(self, group_id):
+        containers = self.active_containers(self.pad_members(group_id))
         with self.lock:
             group = self.group(group_id)
             members = [self.service(sid) for sid in group['member_ids']]
             for service in members:
                 self.check_group_busy(service['id'])
-            if any(self.owned(s) or (s.get('kind') == 'docker' and self.docker_state(s)['active']) or (s.get('kind') == 'compose' and self.compose_state(s)['active']) for s in members):
+            if any(self.owned(s) or s['id'] in containers for s in members):
                 raise ValueError('그룹을 중지한 다음 해제해 주세요.')
             occupied = {s['slot'] for s in self.config['services'] if s['id'] not in group['member_ids'] and s['padset_id'] == group['padset_id']}
             available = [group['slot'], *[s for s in range(16) if s not in occupied and s != group['slot']]]
@@ -543,12 +563,14 @@ class GroupManager:
                     deadline = time.monotonic() + timeout
                     next_probe = 0
                     while True:
-                        if kind == 'compose':
+                        if kind in ('docker', 'compose'):
+                            container_state = self.compose_state if kind == 'compose' else self.docker_state
                             with self.lock:
                                 service = dict(self.service(sid))
-                                cached = self.samples.get(sid)
+                                # A container that was already running may still have a sample from before it started.
+                                cached = self.samples.get(sid) if sid in started or next_probe else None
                             if cached is None:
-                                cached = self.compose_state(service)
+                                cached = container_state(service)
                                 with self.lock:
                                     self.samples[sid] = cached
                             active = bool(cached.get('active'))
@@ -556,7 +578,7 @@ class GroupManager:
                             if not active:
                                 raise ValueError(f"{service['name']}: 실행이 종료되었습니다. 로그를 확인해 주세요.")
                             if not ready and time.monotonic() >= next_probe:
-                                sample = self.compose_state(service)
+                                sample = container_state(service)
                                 with self.lock:
                                     self.samples[sid] = sample
                                 if not sample['active']:

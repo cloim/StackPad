@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
 from fastapi.testclient import TestClient
 from engine import port_open
 from main import create_app
-from auth_helper import sign_in
+from auth_helper import remove_folder, sign_in
 from recommend import command_of
 
 
@@ -45,7 +45,9 @@ class Recommendations(unittest.TestCase):
             subprocess.run(['taskkill.exe', '/F', '/T', '/PID', str(process.pid)], stdin=subprocess.DEVNULL, capture_output=True)
         self.client.__exit__(None, None, None)
         self.engine.monitor.join(timeout=5)
-        self.folder.cleanup()
+        for process in self.spawned:
+            process.wait(timeout=10)
+        remove_folder(self.folder)
 
     def spawn(self, port, cwd):
         process = subprocess.Popen(f'cmd.exe /d /s /c ""{sys.executable}" -u -m http.server {port} --bind 127.0.0.1"', cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)

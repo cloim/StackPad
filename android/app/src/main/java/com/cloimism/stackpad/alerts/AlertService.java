@@ -258,7 +258,7 @@ public class AlertService extends Service {
         } else if ("schedule_failed".equals(kind)) {
             title = padName + ": " + (isKorean() ? "예약 실행 실패" : "Schedule failed");
         } else if ("scene_failed".equals(kind)) {
-            title = padName + ": " + (isKorean() ? "장면 실행 실패" : "Scene failed");
+            title = padName + ": " + (isKorean() ? "흐름 실행 실패" : "Flow failed");
         } else {
             title = padName;
         }

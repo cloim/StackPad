@@ -1,6 +1,6 @@
 """Schedules execute pads and scenes at configured times and days."""
-import copy
 import datetime
+import logging
 import threading
 import uuid
 from typing import Literal
@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 class ScheduleInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
     target_type: Literal['scene', 'pad']
-    target_id: str
+    target_id: str = Field(min_length=1, max_length=64)
     action: Literal['start', 'stop']
     time: str = Field(pattern=r'^\d{2}:\d{2}$')
     days: list[int] = Field(default_factory=lambda: list(range(7)))
@@ -60,7 +60,6 @@ class ScheduleManager:
             try:
                 self.check_schedules()
             except Exception as e:
-                import logging
                 logging.error('Scheduler check error: %s', e)
             self.closed.wait(30.0)
 
@@ -134,8 +133,10 @@ class ScheduleManager:
     def clean_schedules_for_target(self, target_id: str):
         with self.lock:
             schedules = self.config.get('schedules', [])
-            self.config['schedules'] = [s for s in schedules if s.get('target_id') != target_id]
-            self.save()
+            remaining = [s for s in schedules if s.get('target_id') != target_id]
+            if len(remaining) != len(schedules):
+                self.config['schedules'] = remaining
+                self.save()
 
     def check_schedules(self, now: datetime.datetime | None = None):
         if now is None:
@@ -145,6 +146,8 @@ class ScheduleManager:
         current_time_str = now.strftime('%H:%M')
         today_date_str = now.strftime('%Y-%m-%d')
 
+        # Only today's runs can repeat; older records would pile up for as long as the engine runs.
+        self.schedule_last_run = {key: True for key in self.schedule_last_run if f':{today_date_str} ' in key}
         schedules = self.get_schedules()
         for sched in schedules:
             if not sched.get('enabled', True):
@@ -177,7 +180,8 @@ class ScheduleManager:
             # If within execution window (0 <= diff_sec <= 60)
             if 0 <= diff_sec <= 60:
                 self.schedule_last_run[run_key] = True
-                self._execute_schedule(sched)
+                # A group can take minutes to get ready; other schedules due in that time must still run.
+                threading.Thread(target=self._execute_schedule, args=(sched,), name=f"schedule-{sched['id']}", daemon=True).start()
 
     def _execute_schedule(self, sched: dict):
         target_type = sched.get('target_type')
@@ -195,22 +199,19 @@ class ScheduleManager:
                 is_group = any(g['id'] == target_id for g in self.config.get('groups', []))
                 if is_group:
                     self.group_action(target_id, action)
-                else:
-                    if action == 'start':
-                        self.start(target_id)
-                    else:
-                        self.stop(target_id)
+                elif action == 'stop':
+                    self.stop(target_id)
+                elif not self.active(target_id):
+                    # A pad that already runs is what the schedule asked for, not a failure.
+                    self.start(target_id)
 
-            # Record schedule alert if notification is enabled
-            notif_cfg = self.config.get('notifications', {})
-            if notif_cfg.get('schedule', True):
-                act_str = '시작' if action == 'start' else '종료'
-                self.record_alert(
-                    pad_id=target_id,
-                    pad_name=target_name,
-                    kind='schedule_run',
-                    message=f"예약 실행: '{target_name}' {act_str}"
-                )
+            act_str = '시작' if action == 'start' else '종료'
+            self.record_alert(
+                pad_id=target_id,
+                pad_name=target_name,
+                kind='schedule_run',
+                message=f"예약 실행: '{target_name}' {act_str}"
+            )
         except Exception as err:
             self.record_alert(
                 pad_id=target_id,

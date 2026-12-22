@@ -1,6 +1,8 @@
 import argparse
 import asyncio
 import contextlib
+import functools
+import gzip
 import hashlib
 import hmac
 import html
@@ -10,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -19,13 +22,14 @@ from pathlib import Path, PurePosixPath
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 from urllib.parse import urlencode
 import httpx
 from pydantic import BaseModel, Field
 
+from atomic_file import write_text
 from engine import AnyServiceInput, Engine, vscode_path
 from remote import RemoteSpec, ssh_hosts
 import recommend
@@ -48,6 +52,37 @@ from system_metrics import SystemMetrics
 # Keep in step with package.json; tests/test_version.py checks it.
 VERSION = '1.1.57'
 TAILSCALE_CHECK_SECONDS = 60
+COMPRESSED_TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json'}
+
+
+@functools.lru_cache(maxsize=64)
+def gzipped(path, modified, size):
+    return gzip.compress(Path(path).read_bytes(), 6)
+
+
+def web_file(request, target):
+    """A file of the built screen, compressed for phones on a tailnet; this PC reads it faster uncompressed."""
+    media_type = COMPRESSED_TYPES.get(target.suffix.lower())
+    info = target.stat()
+    if not media_type or info.st_size < 1024:
+        return FileResponse(target)
+    headers = {'Vary': 'Accept-Encoding'}
+    if not request.headers.get('x-forwarded-for') or 'gzip' not in request.headers.get('accept-encoding', '').lower():
+        return FileResponse(target, headers=headers)
+    return Response(gzipped(str(target), info.st_mtime_ns, info.st_size), media_type=media_type, headers={**headers, 'Content-Encoding': 'gzip'})
+
+
+class AccessLogFilter(logging.Filter):
+    """Keep changes and failures in the engine log. Screens poll every few seconds, and queries can hold sign-in codes."""
+
+    def filter(self, record):
+        if not isinstance(record.args, tuple) or len(record.args) != 5:
+            return True
+        client, method, path, version, status = record.args
+        if method in ('GET', 'HEAD') and status < 400:
+            return False
+        record.args = (client, method, str(path).partition('?')[0], version, status)
+        return True
 
 
 def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_token=None, engine_port=None, session_lookup=None):
@@ -207,13 +242,15 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
 
             is_events = scope.get('path') == '/api/events'
             connects = "'self' http://ipc.localhost" if is_local(request) else "'self'"
-            policy = f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src {connects}; frame-ancestors 'none'"
+            policy = (f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src {connects}; "
+                      "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
             if is_events:
                 async def send_wrapper(message):
                     if message['type'] == 'http.response.start':
                         headers = MutableHeaders(scope=message)
                         headers['x-content-type-options'] = 'nosniff'
+                        headers['x-frame-options'] = 'DENY'
                         headers['referrer-policy'] = 'no-referrer'
                         headers['content-security-policy'] = policy
                         headers['cache-control'] = 'no-cache'
@@ -232,9 +269,12 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                     response_status = message['status']
                     response_headers = MutableHeaders(scope=message)
                     response_headers['x-content-type-options'] = 'nosniff'
+                    response_headers['x-frame-options'] = 'DENY'
                     response_headers['referrer-policy'] = 'no-referrer'
                     response_headers['content-security-policy'] = policy
-                    response_headers['cache-control'] = 'no-store' if scope.get('path', '').startswith('/api') else 'no-cache'
+                    # Built files under /assets carry a content hash in their name, so a new version always has a new address.
+                    cache = 'no-store' if path.startswith('/api') else 'public, max-age=31536000, immutable' if path.startswith('/assets/') and response_status == 200 else 'no-cache'
+                    response_headers['cache-control'] = cache
                 elif message['type'] == 'http.response.body':
                     content_type = response_headers.get('content-type', '') if response_headers else ''
                     if lang != 'ko' and content_type.startswith('application/json'):
@@ -319,6 +359,9 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         if not is_local(request):
             keys.insert(0, (f'{name}:global', overall))
         with auth_lock:
+            if len(attempts) > 1000:
+                for key in [key for key, queue in attempts.items() if not queue or queue[-1] < now - 300]:
+                    del attempts[key]
             queues = []
             for key, cap in keys:
                 queue = attempts[key]
@@ -419,7 +462,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
             if flow_ticket:
                 return message_page(request, '로그인하지 못했어요', message, 403)
             return RedirectResponse('/?' + urlencode({'auth_error': translate(message, request_lang(request.headers))}), status_code=303)
-        if error or not code or not state or not secrets.compare_digest(request.cookies.get(STATE_COOKIE, ''), state):
+        if error or not code or not state or not secrets.compare_digest(request.cookies.get(STATE_COOKIE, '').encode('utf-8'), state.encode('utf-8')):
             google.flows.pop(state, None)
             return fail('Google 로그인을 취소했거나 시간이 지났습니다. 다시 로그인해 주세요.')
         try:
@@ -644,15 +687,15 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     @app.get('/api/alerts')
     def get_alerts(request: Request, after: int | None = None):
         session_record = current_session(request)
-        control = request.headers.get('x-stackpad-control', '')
-        is_desktop = bool(control_token) and is_local(request) and secrets.compare_digest(control, control_token)
+        is_desktop = has_control_token(request)
         scheme, _, auth_token = request.headers.get('authorization', '').partition(' ')
         widget_token_cand = auth_token if scheme.lower() == 'bearer' else ''
         is_widget = bool(widget_token_cand) and widget_tokens.verify(widget_token_cand)
         if not (session_record or is_desktop or is_widget):
             raise HTTPException(401, '로그인해 주세요.')
         with engine.lock:
-            items = list(engine.alerts)
+            # A phone catching up shows what it receives, so kinds turned off in the settings stay out.
+            items = [a for a in engine.alerts if session_record or is_desktop or engine.alert_wanted(a)]
         if after is not None:
             items = [a for a in items if a['id'] > after]
         return {'alerts': items}
@@ -663,7 +706,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         schedule: bool = True
 
     @app.put('/api/settings/notifications', dependencies=[Depends(authenticated)])
-    async def update_notifications(values: NotificationSettings, request: Request):
+    def update_notifications(values: NotificationSettings, request: Request):
         with engine.lock:
             engine.config['notifications'] = values.model_dump()
             engine.save()
@@ -718,11 +761,11 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
             event_id = 0
             if 'services' in active_topics:
                 event_id += 1
-                payload_str = encode(engine.services_payload())
+                payload_str = encode(await asyncio.to_thread(engine.services_payload))
                 yield f"id: {event_id}\nevent: services\ndata: {payload_str}\n\n"
             if 'settings' in active_topics:
                 event_id += 1
-                payload_str = encode(settings_payload(request))
+                payload_str = encode(await asyncio.to_thread(settings_payload, request))
                 yield f"id: {event_id}\nevent: settings\ndata: {payload_str}\n\n"
 
             queue, unsub = engine.events.register(active_topics)
@@ -736,7 +779,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                             break
                         event_id += 1
                         # Settings depend on who is asking (a phone cannot pick a PC folder), so each subscriber rebuilds its own.
-                        payload_str = encode(settings_payload(request) if topic == 'settings' else data)
+                        payload_str = encode(await asyncio.to_thread(settings_payload, request) if topic == 'settings' else data)
                         yield f"id: {event_id}\nevent: {topic}\ndata: {payload_str}\n\n"
                     except asyncio.TimeoutError:
                         if not await still_authorized():
@@ -1095,7 +1138,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         return {'roots': saved}
 
     @app.get('/{path:path}')
-    def frontend(path: str):
+    def frontend(path: str, request: Request):
         if path == 'api' or path.startswith('api/') or '\\' in path or ':' in path or '\x00' in path or path.startswith('/'):
             raise HTTPException(404)
         parts = PurePosixPath(path).parts if path else ()
@@ -1106,11 +1149,11 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         if not target.is_relative_to(root):
             raise HTTPException(404)
         if target.is_file():
-            return FileResponse(target)
+            return web_file(request, target)
         if not path or '.' not in parts[-1]:
             index = root / 'index.html'
             if index.is_file():
-                return FileResponse(index)
+                return web_file(request, index)
         raise HTTPException(404, '화면 빌드를 확인해 주세요.')
 
     return app
@@ -1162,8 +1205,17 @@ if __name__ == '__main__':
     sys.stdout = sys.stderr = output
     logging.basicConfig(stream=output, level=logging.INFO)
     # The desktop app reads this token to shut the engine down from the tray.
+    # Take the port first: a second engine must stop here, before it replaces the running engine's token or starts pads.
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(('127.0.0.1', args.port))
+    except OSError as error:
+        logging.error('Port %s is already in use, so this engine stops: %s', args.port, error)
+        sys.exit(1)
     control_token = secrets.token_urlsafe(32)
-    (bootstrap / 'control-token').write_text(control_token, 'utf-8')
-    uvicorn.run(create_app(args.data_dir, web, args.desktop_exe, bootstrap / 'storage-location.json', control_token,
-                           None if args.no_tailnet else args.port), host='127.0.0.1', port=args.port,
-                proxy_headers=True, forwarded_allow_ips='127.0.0.1', log_level='info')
+    write_text(bootstrap / 'control-token', control_token)
+    config = uvicorn.Config(create_app(args.data_dir, web, args.desktop_exe, bootstrap / 'storage-location.json', control_token,
+                                       None if args.no_tailnet else args.port),
+                            proxy_headers=True, forwarded_allow_ips='127.0.0.1', log_level='info', server_header=False)
+    logging.getLogger('uvicorn.access').addFilter(AccessLogFilter())
+    uvicorn.Server(config).run(sockets=[listener])

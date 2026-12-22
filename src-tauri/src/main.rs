@@ -164,7 +164,7 @@ fn show_alert_toast(app: &AppHandle, alert: &Value) {
         "gave_up" => format!("{pad_name}: {}", text("재시작 포기", "Gave up restarting")),
         "unhealthy" => format!("{pad_name}: {}", text("응답 이상", "Unhealthy")),
         "schedule_failed" => format!("{pad_name}: {}", text("예약 실행 실패", "Schedule failed")),
-        "scene_failed" => format!("{pad_name}: {}", text("장면 실행 실패", "Scene failed")),
+        "scene_failed" => format!("{pad_name}: {}", text("흐름 실행 실패", "Flow failed")),
         _ => pad_name.to_string(),
     };
     let _ = app.notification().builder().title(title).body(message).show();
@@ -416,8 +416,8 @@ fn save(window: &WebviewWindow) {
     if fs::create_dir_all(parent).is_err() { return; }
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     if fs::write(&temporary, json!({ "x": position.x, "y": position.y, "width": size.width, "height": size.height }).to_string()).is_err() { return; }
-    if path.exists() && fs::remove_file(&path).is_err() { let _ = fs::remove_file(temporary); return; }
-    let _ = fs::rename(temporary, path);
+    // The rename replaces the old file in one step, so a crash here never loses the saved position.
+    if fs::rename(&temporary, path).is_err() { let _ = fs::remove_file(temporary); }
 }
 
 // Moves and resizes arrive in bursts while dragging, so write once they settle.

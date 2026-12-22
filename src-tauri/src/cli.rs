@@ -100,7 +100,11 @@ fn request(address: &str, body: &str) -> Result<Value, Failure> {
     let status = headers.split_whitespace().nth(1).unwrap_or("");
     let data: Value = serde_json::from_str(content).unwrap_or(Value::Null);
     match status {
-        "200" => Ok(data),
+        "200" if data["exit_code"].is_i64() => Ok(data),
+        // A cut-off answer must not end as a failure without a message.
+        "200" => Err(Failure::Rejected(crate::text(
+            "엔진의 응답을 읽지 못했습니다. 상태를 확인한 다음 다시 시도해 주세요.",
+            "Could not read the engine's answer. Check the current state and try again."))),
         "403" => Err(Failure::Rejected(crate::text(
             "엔진이 요청을 거부했습니다. StackPad를 다시 시작한 다음 시도해 주세요.",
             "The engine refused the request. Restart StackPad and try again."))),

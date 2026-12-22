@@ -5,6 +5,8 @@ import threading
 import time
 from pathlib import Path
 
+from atomic_file import write_text
+
 SESSION_TTL = 30 * 24 * 60 * 60
 # Paired phones stay signed in until the owner disconnects them.
 DEVICE_TTL = 365 * 24 * 60 * 60
@@ -38,9 +40,7 @@ class SessionStore:
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix('.tmp')
-        temporary.write_text(json.dumps(self.records, ensure_ascii=False), 'utf-8')
-        temporary.replace(self.path)
+        write_text(self.path, json.dumps(self.records, ensure_ascii=False))
 
     def __len__(self):
         with self.lock:
@@ -71,7 +71,9 @@ class SessionStore:
             return None
         with self.lock:
             value = self.records.pop(_digest(credential), None)
-            self.save()
+            # Anyone can call logout, so an unknown credential must not cause a disk write.
+            if value is not None:
+                self.save()
             return value
 
     def revoke_email(self, email):

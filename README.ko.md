@@ -62,6 +62,7 @@ StackPad는 `http://127.0.0.1:48731`에서 작은 관리 엔진을 실행하고,
 - 패드를 끌어 위치를 바꿉니다. 터치 화면에서는 왼쪽 위 손잡이를 끄세요.
 - StackPad 밖에서 실행한 서버는 **외부 실행**으로 표시되고, 누르면 StackPad가 넘겨받습니다.
 - **환경 설정 > 일반**: 언어, Windows 로그인 시 자동 실행, 로그 보관 기간, AI 사용량, 저장 폴더
+- 설정은 저장 폴더의 `config.backup.json`에 백업되며, 설정 파일이 손상되면 백업으로 복구합니다. 삭제한 패드의 로그는 로그 보관 기간이 끝날 때까지 남습니다.
 - 트레이 메뉴: 열기, 창 닫기(엔진과 서비스 유지), 완전 종료(서비스 유지 또는 모두 중지), 업데이트 설치
 
 ## 명령줄
@@ -109,6 +110,7 @@ PC에 로그인된 AI CLI(Claude Code, Codex, Antigravity)의 5시간, 1주일 �
 - 엔진은 `127.0.0.1`에서만 열립니다. 외부 접속은 Tailscale을 거치므로 내 tailnet 기기만 닿을 수 있고, 모든 요청에 허용된 Google 계정 로그인이 필요해요.
 - 명령은 현재 Windows 사용자 권한으로 실행됩니다. 그 권한을 맡겨도 되는 계정만 추가하세요.
 - OAuth 클라이언트 보안 비밀번호는 로컬 설정 파일에 저장됩니다.
+- 엔진 로그에는 변경 요청과 실패한 요청만 쿼리 문자열 없이 남습니다.
 - 명령줄은 Google 로그인 없이 동작합니다. 현재 Windows 사용자만 읽을 수 있는 엔진 토큰을 쓰고, 엔진은 이 PC에서 온 요청만 받습니다.
 
 ## 개발
@@ -119,6 +121,7 @@ npm install
 npm run dev                         # 화면 개발 서버, /api는 엔진으로 전달
 .venv\Scripts\python backend\main.py --data-dir .test-data --port 48731
 .venv\Scripts\python -m unittest discover tests
+node scripts/log-viewer-ui-test.mjs  # 로그 뷰어와 휴대폰 알림 열기, npm run build 뒤에 실행
 node scripts/i18n-check.mjs         # 모든 화면 문구의 영어 번역 확인
 python scripts/build.py             # release/StackPad에 포터블 빌드
 python scripts/build-android.py     # Android APK, ANDROID_HOME과 JAVA_HOME 필요

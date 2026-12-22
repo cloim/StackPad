@@ -1,7 +1,9 @@
 import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
@@ -47,6 +49,29 @@ class TestScenes(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.engine.get_scene(scene_id)
 
+    def test_running_flow_refuses_a_second_run(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        scene = self.engine.save_scene(None, SceneInput(name='Dev', pad_ids=['pad-1']))
+
+        def pad_active(pad_id):
+            entered.set()
+            release.wait(5)
+            return True
+
+        with patch.object(self.engine, 'is_pad_active', side_effect=pad_active), patch.object(self.engine.events, 'publish') as publish:
+            self.engine.scene_action(scene['id'], 'start')
+            self.assertTrue(entered.wait(5))
+            for action in ('start', 'stop'):
+                with self.assertRaisesRegex(ValueError, '이 흐름을 처리하고 있습니다'):
+                    self.engine.scene_action(scene['id'], action)
+            release.set()
+            self.engine.scene_threads[scene['id']].join(5)
+            self.assertEqual(publish.call_args.args[1]['phase'], 'finished')
+            self.assertEqual(self.engine.scene_progress, {})
+            self.engine.scene_action(scene['id'], 'start')
+            self.engine.scene_threads[scene['id']].join(5)
+
     def test_clean_scenes_for_pad(self):
         # Create a service pad
         sid = self.engine.add(ServiceInput(
@@ -66,7 +91,6 @@ class TestScenes(unittest.TestCase):
         self.assertIn('other-id', updated_scene['pad_ids'])
 
     def test_scene_runs_compose_pad(self):
-        from unittest.mock import patch
         from groups import PadInput
         compose_file = self.temp_dir / 'docker-compose.yml'
         compose_file.write_text('services:\n  db:\n    image: postgres:16\n', 'utf-8')

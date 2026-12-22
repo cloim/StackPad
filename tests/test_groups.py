@@ -213,6 +213,9 @@ class GroupTests(unittest.TestCase):
     def test_group_progress_events(self):
         published = []
         class DummyEvents:
+            def has_subscribers(self, topic):
+                return False
+
             def publish(self, topic, data):
                 if topic == 'progress':
                     published.append(dict(data))

@@ -87,7 +87,7 @@ class EngineNotifyServicesTests(unittest.TestCase):
             published.append((topic, data))
             return original_publish(topic, data)
 
-        with patch.object(hub, 'publish', side_effect=track):
+        with patch.object(hub, 'publish', side_effect=track), patch.object(hub, 'has_subscribers', return_value=True):
             self.engine.notify_services()
             self.assertEqual(len(published), 1)
             self.assertEqual(published[0][0], 'services')

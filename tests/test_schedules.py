@@ -1,8 +1,10 @@
 import datetime
 import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
@@ -91,6 +93,34 @@ class TestSchedules(unittest.TestCase):
         ))
         self.engine.check_schedules(now=monday_late)
         self.assertTrue(self.engine.schedule_last_run.get(f"{sched2['id']}:2026-10-26 09:00"))
+        # Records of earlier days are dropped.
+        self.assertTrue(all(':2026-10-26 ' in key for key in self.engine.schedule_last_run))
+
+    def add_schedule(self, target_id, action='start'):
+        return self.engine.save_schedule(None, ScheduleInput(target_type='pad', target_id=target_id, action=action, time='09:00', days=[0]))
+
+    def test_slow_schedule_does_not_hold_up_another(self):
+        release, second_ran = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        slow, quick = self.add_schedule('slow'), self.add_schedule('quick')
+
+        def execute(sched):
+            if sched['id'] == slow['id']:
+                release.wait(10)
+            else:
+                second_ran.set()
+
+        with patch.object(self.engine, '_execute_schedule', side_effect=execute):
+            self.engine.check_schedules(now=datetime.datetime(2026, 10, 19, 9, 0, 15))
+            self.assertTrue(second_ran.wait(3), quick['id'])
+
+    def test_schedule_for_a_pad_already_in_that_state_succeeds(self):
+        sid = self.engine.add(ServiceInput(name='Running', command='echo hi', cwd=str(self.temp_dir), slot=0))
+        with patch.object(self.engine, 'active', return_value=True), patch.object(self.engine, 'start') as start:
+            self.engine._execute_schedule(self.add_schedule(sid))
+            start.assert_not_called()
+        self.engine._execute_schedule(self.add_schedule(sid, 'stop'))
+        self.assertEqual([alert['kind'] for alert in self.engine.alerts], ['schedule_run', 'schedule_run'])
 
 
 if __name__ == '__main__':

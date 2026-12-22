@@ -62,6 +62,7 @@ Settings, logs and sign-in records are stored in `%USERPROFILE%\.config\stackpad
 - Drag pads to rearrange them; on touch screens use the handle at the top left.
 - A server you started outside StackPad shows as **Running outside**; tap it to let StackPad take it over.
 - **Settings > General**: language, start with Windows, log retention, AI usage, and the storage folder.
+- StackPad keeps a backup of its settings (`config.backup.json` in the storage folder) and restores it when the settings file is damaged. Logs of a deleted pad stay until the log retention period ends.
 - Tray menu: open, close the window (engine and services keep running), quit StackPad (optionally stopping every service), and install updates.
 
 ## Command line
@@ -110,6 +111,7 @@ Remote pads run your commands over SSH with your own keys (`~/.ssh/config` alias
 - The engine listens on `127.0.0.1` only. Remote access goes through Tailscale, so only your tailnet devices can reach it, and every request still needs an allowed Google account.
 - Commands run as your Windows user. Only add Google accounts you trust with that.
 - The OAuth client secret is stored in the local settings file.
+- The engine log records changes and failed requests only, without query strings.
 - The command line needs no Google sign-in: it uses the engine token readable only by your Windows user, and the engine accepts it only from this PC.
 
 ## Development
@@ -120,6 +122,7 @@ npm install
 npm run dev                         # web screen with hot reload, proxies /api to the engine
 .venv\Scripts\python backend\main.py --data-dir .test-data --port 48731
 .venv\Scripts\python -m unittest discover tests
+node scripts/log-viewer-ui-test.mjs  # log viewer and phone alert taps, after npm run build
 node scripts/i18n-check.mjs         # every UI message has an English translation
 python scripts/build.py             # portable build in release/StackPad
 python scripts/build-android.py     # Android APK, needs ANDROID_HOME and JAVA_HOME

@@ -83,6 +83,8 @@ EN = {
     '구성을 중복으로 선택했습니다.': 'A service was chosen twice.',
     '패드를 찾을 수 없습니다.': 'Pad not found.',
     '패드 설정에서 열 주소를 입력해 주세요.': 'Enter the address to open in the pad settings.',
+    '실행이나 종료를 처리하고 있습니다. 완료 후 다시 시도해 주세요.': 'This pad is starting or stopping. Try again when it finishes.',
+    '설정 파일이 손상되어 마지막 백업으로 복구했습니다. 최근에 바꾼 설정을 확인해 주세요.': 'The settings file was damaged and restored from the last backup. Check your recent changes.',
     '그룹 작업이 진행 중입니다. 완료 후 다시 시도해 주세요.': 'A group operation is running. Try again when it finishes.',
     '도메인 URL은 http 또는 https 주소로 입력해 주세요.': 'Enter an http or https address for the domain URL.',
     '로컬 URL은 localhost 또는 127.0.0.1 주소로 입력해 주세요.': 'Enter a localhost or 127.0.0.1 address for the local URL.',
@@ -201,6 +203,8 @@ EN = {
     # Flows and schedules
     '흐름 이름을 한 줄로 입력해 주세요.': 'Enter the flow name on one line.',
     '등록되지 않은 흐름입니다.': 'Flow not found.',
+    '흐름 색상을 확인해 주세요.': 'Check the flow color.',
+    '이 흐름을 처리하고 있습니다. 완료 후 다시 시도해 주세요.': 'This flow is running. Try again when it finishes.',
     '흐름을 찾을 수 없습니다: {0}': 'Flow not found: {0}',
     '흐름 이름을 지정해 주세요: --name': 'Specify the flow name: --name',
     '흐름 \'{0}\' 실행 중 \'{1}\' 시작 실패: {2}': 'Failed to start \'{1}\' while running flow \'{0}\': {2}',

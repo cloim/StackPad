@@ -619,7 +619,7 @@ def message(error, lang):
             text = translate(item.get('msg', ''), lang).removeprefix('Value error, ')
             lines.append(f'{where}: {text}' if where else text)
         return '\n'.join(lines)
-    text = str(error)
+    text = str(error) or type(error).__name__
     if isinstance(error, KeyError):
         text = text.strip("'\"")
     return translate(text, lang)

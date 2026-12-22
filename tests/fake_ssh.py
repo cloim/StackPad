@@ -4,6 +4,9 @@ import sys
 import time
 from pathlib import Path
 
+# A Linux server answers in UTF-8 whatever code page this PC uses.
+sys.stdout.reconfigure(encoding='utf-8')
+sys.stderr.reconfigure(encoding='utf-8')
 args = sys.argv[1:]
 while args and args[0] in ('-o', '-p'):
     args = args[2:]

@@ -12,6 +12,9 @@ import tempfile
 import threading
 from pathlib import Path
 
+from atomic_file import write_text
+from windows_tools import POWERSHELL
+
 
 # Compare SIDs instead of localized account names. Ownership and DELETE_CHILD on an ancestor
 # also matter because those rights can replace an otherwise private directory.
@@ -76,9 +79,8 @@ def restrict_directory_acl(path: Path, *, replace=False):
         return
     try:
         encoded = base64.b64encode(_ACL_SCRIPT.encode('utf-16-le')).decode('ascii')
-        powershell = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
         subprocess.run(
-            [str(powershell), '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+            [POWERSHELL, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
             env={**os.environ, 'STACKPAD_ACL_PATH': str(path), 'STACKPAD_ACL_MODE': 'replace' if replace else 'verify'},
             check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=120,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
@@ -121,6 +123,9 @@ class StorageLocation:
         engine = self.engine
         widget_lock = self.widget_tokens.lock if self.widget_tokens else contextlib.nullcontext()
         with engine.lock, self.sessions.lock, widget_lock:
+            # A start in progress is writing its log and launch files into the current folder.
+            if engine.local_busy:
+                raise ValueError('실행이나 종료를 처리하고 있습니다. 완료 후 다시 시도해 주세요.')
             source = engine.data_dir.resolve()
             if target == source:
                 return str(source)
@@ -142,9 +147,7 @@ class StorageLocation:
                     if service.get('kind', 'local') == 'local' and engine.owned(service):
                         service['runtime']['log_source'] = service['runtime'].get('log_source') or str(engine.latest_service_log(service['id']))
                 new_config = target / 'config.json'
-                temporary = new_config.with_suffix('.tmp')
-                temporary.write_text(json.dumps(moved, ensure_ascii=False, indent=2), 'utf-8')
-                temporary.replace(new_config)
+                write_text(new_config, json.dumps(moved, ensure_ascii=False, indent=2))
                 if getattr(old_output, 'name', None):
                     try:
                         old_path = Path(old_output.name)
@@ -154,9 +157,7 @@ class StorageLocation:
                             new_output = dest.open('a', encoding='utf-8', buffering=1)
                     except Exception:
                         pass
-                pointer_temp = self.pointer.with_suffix('.tmp')
-                pointer_temp.write_text(json.dumps({'path': str(target)}, ensure_ascii=False), 'utf-8')
-                pointer_temp.replace(self.pointer)
+                write_text(self.pointer, json.dumps({'path': str(target)}, ensure_ascii=False))
             except OSError:
                 if new_output is not None:
                     new_output.close()

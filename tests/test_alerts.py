@@ -70,14 +70,15 @@ class AlertsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.status_code, 200)
         data = res.json()['alerts']
         self.assertEqual(len(data), 4)
-        self.assertEqual([a['id'] for a in data], [1, 2, 3, 4])
+        first = data[0]['id']
+        self.assertEqual([a['id'] for a in data], [first, first + 1, first + 2, first + 3])
 
-        # 2. Fetch with after=2
-        res2 = await self.client.get('/api/alerts?after=2')
+        # 2. Fetch what came after the second alert
+        res2 = await self.client.get(f'/api/alerts?after={first + 1}')
         self.assertEqual(res2.status_code, 200)
         data2 = res2.json()['alerts']
         self.assertEqual(len(data2), 2)
-        self.assertEqual([a['id'] for a in data2], [3, 4])
+        self.assertEqual([a['id'] for a in data2], [first + 2, first + 3])
 
     async def test_update_notifications_settings_api(self):
         res = await self.client.put('/api/settings/notifications', json={

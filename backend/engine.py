@@ -1,6 +1,8 @@
 """Owned-process service supervisor. Windows launches are detached through WMI."""
 import base64
+import contextlib
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, wait
 import hashlib
 import json
 import logging
@@ -16,7 +18,9 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from atomic_file import write_text
 from events import EventHub
+from windows_tools import POWERSHELL
 
 from i18n import system_text
 from typing import Annotated, Literal, Union
@@ -141,6 +145,11 @@ def with_error_line(message, line):
     return f'{message}\n{line}' if line else message
 
 
+DAILY_LOG = re.compile(r'\d{4}-\d{2}-\d{2}')
+# A start or stop that another request is waiting for: launching, ending and the port check each have their own limit.
+OPERATION_WAIT = 60
+
+
 def port_open(port):
     # Servers bound to localhost may listen on IPv6 only.
     for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
@@ -156,7 +165,7 @@ def port_open(port):
 
 def powershell(script):
     encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
-    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], stdin=subprocess.DEVNULL, capture_output=True, timeout=20, creationflags=0x08000000)
+    result = subprocess.run([POWERSHELL, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], stdin=subprocess.DEVNULL, capture_output=True, timeout=20, creationflags=0x08000000)
     if result.returncode:
         raise RuntimeError(result.stderr.decode('utf-8', errors='replace')[-800:])
     return result.stdout.decode('utf-8-sig', errors='replace').strip()
@@ -173,6 +182,21 @@ def vscode_path():
     return next((str(path) for path in candidates if path.is_file()), None)
 
 
+class WatchState:
+    """What the monitor remembers between passes."""
+
+    def __init__(self):
+        self.opener = build_opener(ProxyHandler({}))
+        self.last_purge = time.time()
+        self.last_listeners = 0
+        self.last_docker_poll = 0.0
+        self.viewed = False
+        self.ports = {}
+        self.reported = None
+        self.probe_pool = ThreadPoolExecutor(8, thread_name_prefix='health-check')
+        self.probes = {}
+
+
 class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager, ScheduleManager):
     def __init__(self, data_dir, desktop_exe=None):
         self.data_dir = Path(data_dir)
@@ -181,6 +205,10 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         self.logs.mkdir(exist_ok=True)
         self.path = self.data_dir / 'config.json'
         self.lock = threading.RLock()
+        # Local pads being started or stopped, by the thread doing it. Windows needs seconds for that work,
+        # so it runs without the engine lock while this keeps other changes to the same pad out.
+        self.local_busy = {}
+        self.local_done = threading.Condition()
         self.events = EventHub()
         self.wake = threading.Event()
         self.stats = {'listener_calls': 0, 'ticks': 0, 'docker_polls': 0}
@@ -196,7 +224,8 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         self.pad_desired = {}
         self.restarts = {}
         self.alerts = deque(maxlen=100)
-        self._alert_counter = 0
+        # Phones ask for alerts after the last id they saw, so ids keep growing across engine restarts.
+        self._alert_counter = int(time.time())
         self._last_unhealthy = set()
         self._unhealthy_counts = defaultdict(int)
         self.group_progress = {}
@@ -207,7 +236,12 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         self.history = {}
         self.last_history_tick = 0
         self.closed = threading.Event()
-        self.config = json.loads(self.path.read_text('utf-8')) if self.path.exists() else {'services': []}
+        self._external_checks = {}
+        restored = False
+        if self.path.exists():
+            self.config, restored = self.load_config()
+        else:
+            self.config = {'services': []}
         # Google sign-in replaced the former app password.
         if self.config.pop('password', None) is not None:
             self.save()
@@ -225,6 +259,9 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         # AI usage reads unofficial CLI endpoints, so new installs start with it off; existing setups keep it on.
         if 'usage_providers' not in self.config:
             self.config['usage_providers'] = ['claude', 'codex', 'antigravity'] if self.config['services'] else []
+        self.backup_config()
+        if restored:
+            self.record_alert('', 'StackPad', 'config_restored', '설정 파일이 손상되어 마지막 백업으로 복구했습니다. 최근에 바꾼 설정을 확인해 주세요.')
         self.migrate_legacy_files()
         self.purge_expired_logs()
         for service in self.config['services']:
@@ -233,6 +270,38 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         self.start_scheduler()
         self.monitor = threading.Thread(target=self.watch, daemon=True)
         self.remote_init()
+
+    @property
+    def backup_path(self):
+        return self.path.with_name('config.backup.json')
+
+    def load_config(self):
+        """Read the settings, or the last good copy when the file is damaged. The damaged file is kept for inspection."""
+        def read(path):
+            config = json.loads(path.read_text('utf-8'))
+            if not isinstance(config, dict) or not isinstance(config.get('services'), list):
+                raise ValueError('Invalid settings')
+            return config
+        try:
+            return read(self.path), False
+        except ValueError:
+            if not self.backup_path.exists():
+                raise
+            config = read(self.backup_path)
+        damaged = self.path.with_name(f"config.damaged-{time.strftime('%Y%m%d-%H%M%S')}.json")
+        shutil.copy2(self.path, damaged)
+        shutil.copy2(self.backup_path, self.path)
+        logging.error('Settings were damaged and restored from the backup; the damaged file is %s', damaged)
+        return config, True
+
+    def backup_config(self):
+        try:
+            with self.lock:
+                current = self.path.read_text('utf-8') if self.path.exists() else None
+                if current and (not self.backup_path.exists() or self.backup_path.read_text('utf-8') != current):
+                    write_text(self.backup_path, current)
+        except OSError as error:
+            logging.warning('Settings backup failed: %s', error)
 
     def pad_id_for(self, service_id):
         group = self.member_group(service_id)
@@ -263,7 +332,8 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
 
     def latest_service_log(self, service_id):
         log_dir = self.service_logs_dir(service_id)
-        log_files = sorted(log_dir.glob('*.log'), key=lambda p: p.name, reverse=True)
+        # Logs moved from earlier versions are named legacy*.log and are always older than a daily log.
+        log_files = sorted(log_dir.glob('*.log'), key=lambda p: (bool(DAILY_LOG.fullmatch(p.stem)), p.name), reverse=True)
         if log_files:
             return log_files[0]
         legacy = self.logs / f'{service_id}.log'
@@ -333,47 +403,59 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         retention_days = self.config.get('log_retention_days', 14)
         if not retention_days or retention_days <= 0:
             return
-        cutoff_date = datetime.now().date() - timedelta(days=retention_days)
-        today_date = datetime.now().date()
+        cutoff = datetime.now().date() - timedelta(days=retention_days)
 
-        services_dir = self.data_dir / 'services'
-        if services_dir.exists():
-            for s_dir in services_dir.iterdir():
-                if not s_dir.is_dir():
-                    continue
-                logs_dir = s_dir / 'logs'
-                if not logs_dir.exists():
-                    continue
-                for log_file in logs_dir.glob('*.log'):
-                    stem = log_file.stem
-                    try:
-                        file_date = datetime.strptime(stem, '%Y-%m-%d').date()
-                        if file_date < cutoff_date and file_date != today_date:
-                            try:
-                                log_file.unlink()
-                            except Exception:
-                                pass
-                    except ValueError:
-                        try:
-                            mtime = datetime.fromtimestamp(log_file.stat().st_mtime).date()
-                            if mtime < cutoff_date:
-                                log_file.unlink()
-                        except Exception:
-                            pass
-
-        engine_logs_dir = self.logs
-        if engine_logs_dir.exists():
-            for log_file in engine_logs_dir.glob('engine-*.log'):
+        def purge(log_file, date_text):
+            try:
                 try:
-                    date_str = log_file.stem.replace('engine-', '')
-                    file_date = datetime.strptime(date_str, '%Y-%m-%d').date()
-                    if file_date < cutoff_date and file_date != today_date:
-                        try:
-                            log_file.unlink()
-                        except Exception:
-                            pass
+                    written = datetime.strptime(date_text, '%Y-%m-%d').date()
                 except ValueError:
-                    pass
+                    written = datetime.fromtimestamp(log_file.stat().st_mtime).date()
+                if written < cutoff:
+                    log_file.unlink()
+            except OSError:
+                pass  # Still open in a running service; the next pass tries again.
+
+        for log_file in self.logs.glob('engine-*.log'):
+            purge(log_file, log_file.stem.removeprefix('engine-'))
+        services_dir = self.data_dir / 'services'
+        if not services_dir.exists():
+            return
+        with self.lock:
+            registered = {s['id'] for s in self.config['services']}
+        for folder in services_dir.iterdir():
+            if not folder.is_dir():
+                continue
+            for log_file in (folder / 'logs').glob('*.log'):
+                purge(log_file, log_file.stem)
+            if folder.name not in registered:
+                self.remove_empty_service_dir(folder)
+
+    @staticmethod
+    def remove_launch_files(folder):
+        for name in ('run.cmd', 'run.txt'):
+            with contextlib.suppress(OSError):
+                (folder / name).unlink(missing_ok=True)
+
+    def remove_empty_service_dir(self, folder):
+        """A deleted pad keeps its logs until they expire; after that only its launch files are left to remove."""
+        logs = folder / 'logs'
+        if any(logs.glob('*')) or any(item.name not in ('logs', 'run.cmd', 'run.txt') for item in folder.iterdir()):
+            return
+        self.remove_launch_files(folder)
+        for directory in (logs, folder):
+            with contextlib.suppress(OSError):
+                directory.rmdir()
+
+    def forget_service(self, service_id):
+        """Drop everything remembered about a pad that was deleted or left its pad; its logs stay until they expire."""
+        with self.lock:
+            for record in (self.pad_desired, self.samples, self.externals, self.history, self.restarts, self._unhealthy_counts, self._external_checks):
+                record.pop(service_id, None)
+            self._last_unhealthy.discard(service_id)
+            self.forget_remote(service_id)
+        # The launch files hold the full command, which may include secrets.
+        self.remove_launch_files(self.data_dir / 'services' / service_id)
 
     def services_payload(self):
         with self.lock:
@@ -393,6 +475,10 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             }
 
     def notify_services(self):
+        # Building the payload costs more than a tick itself, and every new viewer gets a full copy on connecting.
+        if not self.events.has_subscribers('services'):
+            self._last_services_hash = None
+            return
         try:
             payload = self.services_payload()
             digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode('utf-8')).hexdigest()
@@ -437,28 +523,21 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
                 'message': message,
             }
             self.alerts.append(item)
-            notifications = self.config.get('notifications', {'crash': True, 'unhealthy': True, 'schedule': True})
-            should_publish = True
-            if kind in ('crashed', 'restarted', 'gave_up') and not notifications.get('crash', True):
-                should_publish = False
-            elif kind == 'unhealthy' and not notifications.get('unhealthy', True):
-                should_publish = False
-            elif kind in ('schedule_failed', 'scene_failed') and not notifications.get('schedule', True):
-                should_publish = False
-
-            if should_publish and hasattr(self, 'events'):
+            if self.alert_wanted(item):
                 self.events.publish('alert', item)
             return item
 
+    def alert_wanted(self, alert):
+        """Whether the notification settings let this alert reach the desktop and phones."""
+        category = {'crashed': 'crash', 'restarted': 'crash', 'gave_up': 'crash', 'unhealthy': 'unhealthy',
+                    'schedule_failed': 'schedule', 'schedule_run': 'schedule', 'scene_failed': 'schedule'}.get(alert['kind'])
+        return category is None or self.config.get('notifications', {}).get(category, True)
+
     def save(self):
-        temporary = self.path.with_suffix('.tmp')
-        temporary.write_text(json.dumps(self.config, ensure_ascii=False, indent=2), 'utf-8')
-        os.replace(temporary, self.path)
+        write_text(self.path, json.dumps(self.config, ensure_ascii=False, indent=2))
         self.last_activity = time.time()
-        if hasattr(self, 'wake'):
-            self.wake.set()
-        if hasattr(self, 'events'):
-            self.notify_services()
+        self.wake.set()
+        self.notify_services()
 
     def service(self, service_id):
         for service in self.config['services']:
@@ -486,16 +565,56 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
                 ports.setdefault(connection.laddr.port, set()).add(connection.pid)
         return ports
 
+    def process_trees(self, services):
+        """Each running service's process with its descendants, from one system snapshot instead of one per service."""
+        roots = {service['id']: process for service in services if (process := self.owned(service))}
+        if not roots:
+            return {}
+        children = defaultdict(list)
+        for pid, parent_pid in psutil._ppid_map().items():
+            children[parent_pid].append(pid)
+        trees = {}
+        for service_id, root in roots.items():
+            tree, seen = [root], {root.pid}
+            for parent in tree:
+                for pid in children[parent.pid]:
+                    if pid in seen:
+                        continue
+                    seen.add(pid)
+                    try:
+                        child = psutil.Process(pid)
+                        # Windows reuses ids, so an older process is not a child even when it names this parent.
+                        if parent.create_time() <= child.create_time():
+                            tree.append(child)
+                    except psutil.Error:
+                        pass
+            trees[service_id] = tree
+        return trees
+
     def owned_pids(self):
-        pids = set()
-        for service in self.config['services']:
-            process = self.owned(service)
-            if process:
-                try:
-                    pids |= {process.pid, *(c.pid for c in process.children(recursive=True))}
-                except psutil.NoSuchProcess:
-                    pass
-        return pids
+        with self.lock:
+            services = [dict(s) for s in self.config['services']]
+        return {process.pid for tree in self.process_trees(services).values() for process in tree}
+
+    def check_external(self, service, ports, owned):
+        """external() with its last answer kept while the same processes listen; tracing them is the costly part."""
+        pids = ports.get(service.get('port'))
+        if not pids:
+            self._external_checks.pop(service['id'], None)
+            return None
+        listening = []
+        for pid in sorted(pids):
+            try:
+                listening.append((pid, psutil.Process(pid).create_time(), pid in owned))
+            except psutil.Error:
+                listening.append((pid, None, pid in owned))
+        key = (service['port'], service['cwd'], listening)
+        previous = self._external_checks.get(service['id'])
+        if previous and previous[0] == key:
+            return previous[1]
+        found = self.external(service, ports, owned)
+        self._external_checks[service['id']] = (key, found)
+        return found
 
     def external(self, service, ports=None, owned=None):
         """Classify a listener on a stopped pad's port as this project's server or an unrelated one."""
@@ -557,7 +676,7 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
                     continue
             except psutil.NoSuchProcess:
                 continue
-            subprocess.run(['taskkill.exe', '/F', '/T', '/PID', str(pid)], stdin=subprocess.DEVNULL, capture_output=True, timeout=20, creationflags=0x08000000)
+            self.end_process_tree(process)
         deadline = time.monotonic() + 15
         while port_open(service['port']):
             if time.monotonic() >= deadline:
@@ -566,11 +685,14 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         self.externals.pop(service['id'], None)
 
     def add(self, values, service_id=None):
+        data = values.model_dump()
+        # Docker can take seconds to answer, so ask it before taking the engine lock.
+        if data['kind'] == 'docker':
+            data['container'] = docker_cli('inspect', '--format', '{{.Id}}', data['container']).strip()
+        containers = self.active_containers([service_id]) if service_id else set()
         with self.lock:
-            data = values.model_dump()
             self.padset(data['padset_id'])
             if data['kind'] == 'docker':
-                data['container'] = docker_cli('inspect', '--format', '{{.Id}}', data['container']).strip()
                 if any(s.get('kind') == 'docker' and s.get('container') == data['container'] and s['id'] != service_id for s in self.config['services']):
                     raise ValueError('이미 등록된 컨테이너입니다.')
             elif data['kind'] == 'compose':
@@ -588,7 +710,7 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             if service_id:
                 self.check_group_busy(service_id)
                 service = self.service(service_id)
-                if self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']) or (service.get('kind') == 'compose' and self.compose_state(service)['active']):
+                if self.owned(service) or service_id in containers:
                     raise ValueError('서비스를 중지한 다음 설정을 변경해 주세요.')
                 replace_kind(service, data)
                 service.update(runtime=None, error='')
@@ -601,20 +723,16 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             return service['id']
 
     def delete(self, service_id):
+        containers = self.active_containers([service_id])
         with self.lock:
             self.check_group_busy(service_id)
             if self.member_group(service_id):
                 raise ValueError('그룹 관리에서 구성을 분리한 다음 삭제해 주세요.')
             service = self.service(service_id)
-            if self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']) or (service.get('kind') == 'compose' and self.compose_state(service)['active']):
+            if self.owned(service) or service_id in containers:
                 raise ValueError('서비스를 중지한 다음 삭제해 주세요.')
             self.config['services'].remove(service)
-            self.pad_desired.pop(service_id, None)
-            self.samples.pop(service_id, None)
-            self._unhealthy_counts.pop(service_id, None)
-            self._last_unhealthy.discard(service_id)
-            self.history.pop(service_id, None)
-            self.forget_remote(service_id)
+            self.forget_service(service_id)
             self.clean_scenes_for_pad(service_id)
             self.clean_schedules_for_target(service_id)
             shutil.rmtree(self.data_dir / 'services' / service_id, ignore_errors=True)
@@ -622,25 +740,23 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
 
     def active(self, service_id):
         with self.lock:
-            service = self.service(service_id)
+            service = dict(self.service(service_id))
             if self.is_remote_service(service):
                 return self.remote_status(service_id) in ('running', 'starting', 'unhealthy')
-            if service.get('kind') == 'docker':
-                return self.docker_state(service)['active']
-            if service.get('kind') == 'compose':
-                return self.compose_state(service)['active']
-            return bool(self.owned(service))
+        if service.get('kind') == 'docker':
+            return self.docker_state(service)['active']
+        if service.get('kind') == 'compose':
+            return self.compose_state(service)['active']
+        return bool(self.owned(service))
 
     def status_of(self, service_id):
         with self.lock:
-            service = self.service(service_id)
+            service = dict(self.service(service_id))
             if self.is_remote_service(service):
                 return self.remote_status(service_id)
-            if service.get('kind') == 'docker':
-                return self.docker_state(service)['status']
-            if service.get('kind') == 'compose':
-                return self.compose_state(service)['status']
-            return self.samples.get(service_id, {}).get('status')
+            if service.get('kind') not in ('docker', 'compose'):
+                return self.samples.get(service_id, {}).get('status')
+        return (self.docker_state if service['kind'] == 'docker' else self.compose_state)(service)['status']
 
     def local_ready(self, service, opener=None):
         """Check a local service's configured readiness probe, or return None when it has none."""
@@ -657,12 +773,43 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         except Exception:
             return False
 
+    @contextlib.contextmanager
+    def local_operation(self, service_id):
+        """Hold one local pad while Windows starts or stops it. The engine lock stays free, so other pads keep answering."""
+        me = threading.get_ident()
+        deadline = time.monotonic() + OPERATION_WAIT
+        while True:
+            with self.lock:
+                holder = self.local_busy.get(service_id)
+                if holder in (None, me) or self.group_operations.get(service_id, me) != me:
+                    self.check_group_busy(service_id)
+                    self.service(service_id)
+                    self.local_busy[service_id] = me
+                    break
+            # A stop pressed during a start waits for it, then stops the result.
+            with self.local_done:
+                if time.monotonic() >= deadline:
+                    raise ValueError('실행이나 종료를 처리하고 있습니다. 완료 후 다시 시도해 주세요.')
+                self.local_done.wait(0.2)
+        if holder == me:
+            yield
+            return
+        try:
+            self.notify_services()
+            yield
+        finally:
+            with self.lock:
+                self.local_busy.pop(service_id, None)
+            with self.local_done:
+                self.local_done.notify_all()
+            self.notify_services()
+
     def restart(self, service_id):
-        if self.is_remote(service_id):
+        if self.service(service_id).get('kind', 'local') != 'local':
             self.stop(service_id)
             self.start(service_id)
             return
-        with self.lock:
+        with self.local_operation(service_id):
             self.stop(service_id)
             self.start(service_id)
 
@@ -674,13 +821,15 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             return self.compose_action(service_id, 'start')
         if self.is_remote(service_id):
             return self.remote_action(service_id, 'start')
-        with self.lock:
-            # Only a start the user asks for resets the restart history; automatic restarts must count toward restart_max.
-            if not auto:
-                self.restarts.pop(service_id, None)
-            self.check_group_busy(service_id)
-            service = self.service(service_id)
-            if self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']):
+        with self.local_operation(service_id):
+            with self.lock:
+                # Only a start the user asks for resets the restart history; automatic restarts must count toward restart_max.
+                if not auto:
+                    self.restarts.pop(service_id, None)
+                elif service_id not in self.restarts:
+                    return  # The user stopped or started this pad while the automatic restart was waiting.
+                service = dict(self.service(service_id))
+            if self.owned(service):
                 raise ValueError('이미 실행 중인 서비스입니다.')
             if service['port'] and port_open(service['port']):
                 if not takeover:
@@ -689,47 +838,56 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             if not Path(service['cwd']).is_dir():
                 raise ValueError('작업 폴더를 확인해 주세요.')
             self.sync_service_log(service_id)
-            s_dir = self.service_dir(service_id)
-            log = self.current_service_log(service_id)
-            with log.open('a', encoding='utf-8') as output:
-                output.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {system_text('서비스 시작')}\n")
-            wrapper = s_dir / 'run.cmd'
-            command_file = s_dir / 'run.txt'
-            command_file.write_text(service['command'] + '\r\n', encoding='utf-8')
-            # The batch file never parses the command: it reads it as data and hands it to a child cmd via
-            # delayed expansion, so %, quotes and parentheses mean what they mean in a terminal. Redirection
-            # applies to the child cmd, so chained commands share the log.
-            wrapper.write_text('@echo off\r\nchcp 65001 > nul\r\nset PYTHONIOENCODING=utf-8\r\nset PYTHONUNBUFFERED=1\r\n'
-                               f'for /f "usebackq eol= delims=" %%L in ("{command_file}") do set "STACKPAD_COMMAND=%%L"\r\n'
-                               'setlocal EnableDelayedExpansion\r\n'
-                               f'cmd.exe /d /s /c "!STACKPAD_COMMAND!" < nul >> "{log}" 2>&1\r\n', encoding='utf-8')
-            command_line = f'cmd.exe /d /s /c ""{wrapper}""'
-            payload = base64.b64encode(json.dumps({'command': command_line, 'cwd': service['cwd']}).encode()).decode()
-            script = f"""$ErrorActionPreference='Stop'
+            log, command_line = self.write_launch_files(service)
+            process_id = self.launch_detached(command_line, service['cwd'])
+            try:
+                process = psutil.Process(process_id)
+                runtime, error = {'pid': process.pid, 'created': process.create_time(), 'log_source': str(log)}, ''
+            except psutil.NoSuchProcess:
+                runtime, error = None, '명령이 곧바로 종료되었습니다. 로그를 확인해 주세요.'
+            with self.lock:
+                # The settings may have been saved meanwhile, so change the current record instead of the copy above.
+                self.service(service_id).update(runtime=runtime, error=error)
+                if service_id not in self.group_operations:
+                    self.set_pad_desired(self.pad_id_for(service_id), 'running')
+                if runtime:
+                    self.samples[service_id] = {'status': 'starting'}
+                    self._unhealthy_counts.pop(service_id, None)
+                    self._last_unhealthy.discard(service_id)
+                self.save()
+
+    def write_launch_files(self, service):
+        """Prepare the batch file that runs the pad's command into today's log. Returns the log and the command line."""
+        folder = self.service_dir(service['id'])
+        log = self.current_service_log(service['id'])
+        with log.open('a', encoding='utf-8') as output:
+            output.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {system_text('서비스 시작')}\n")
+        wrapper = folder / 'run.cmd'
+        command_file = folder / 'run.txt'
+        command_file.write_text(service['command'] + '\r\n', encoding='utf-8')
+        # The batch file never parses the command: it reads it as data and hands it to a child cmd via
+        # delayed expansion, so %, quotes and parentheses mean what they mean in a terminal. Redirection
+        # applies to the child cmd, so chained commands share the log.
+        wrapper.write_text('@echo off\r\nchcp 65001 > nul\r\nset PYTHONIOENCODING=utf-8\r\nset PYTHONUNBUFFERED=1\r\n'
+                           f'for /f "usebackq eol= delims=" %%L in ("{command_file}") do set "STACKPAD_COMMAND=%%L"\r\n'
+                           'setlocal EnableDelayedExpansion\r\n'
+                           f'cmd.exe /d /s /c "!STACKPAD_COMMAND!" < nul >> "{log}" 2>&1\r\n', encoding='utf-8')
+        return log, f'cmd.exe /d /s /c ""{wrapper}""'
+
+    @staticmethod
+    def launch_detached(command_line, cwd):
+        """Start a hidden process through WMI so it outlives the engine. Returns its process id."""
+        payload = base64.b64encode(json.dumps({'command': command_line, 'cwd': cwd}).encode()).decode()
+        script = f"""$ErrorActionPreference='Stop'
 $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}')) | ConvertFrom-Json
 $startup = New-CimInstance -CimClass (Get-CimClass Win32_ProcessStartup) -Property @{{ShowWindow=[uint16]0}} -ClientOnly
 $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine=$p.command;CurrentDirectory=$p.cwd;ProcessStartupInformation=$startup}}
 $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
 """
-            result = json.loads(powershell(script))
-            if result['ReturnValue'] != 0:
-                raise RuntimeError(f"서비스 실행 실패: WMI {result['ReturnValue']}")
-            try:
-                process = psutil.Process(result['ProcessId'])
-                created = process.create_time()
-            except psutil.NoSuchProcess:
-                service.update(runtime=None, error='명령이 곧바로 종료되었습니다. 로그를 확인해 주세요.')
-                if service_id not in self.group_operations:
-                    self.set_pad_desired(self.pad_id_for(service_id), 'running')
-                self.save()
-                return
-            service.update(runtime={'pid': process.pid, 'created': created, 'log_source': str(log)}, error='')
-            if service_id not in self.group_operations:
-                self.set_pad_desired(self.pad_id_for(service_id), 'running')
-            self.samples[service_id] = {'status': 'starting'}
-            self._unhealthy_counts.pop(service_id, None)
-            self._last_unhealthy.discard(service_id)
-            self.save()
+        result = json.loads(powershell(script))
+        if result['ReturnValue'] != 0:
+            raise RuntimeError(f"서비스 실행 실패: WMI {result['ReturnValue']}")
+        return result['ProcessId']
 
     def stop_all_local(self):
         """Stop every running local process and container; remote servers are left alone. Returns names that failed."""
@@ -738,8 +896,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
             if self.is_remote_service(service):
                 continue
             try:
-                running = self.owned(service) or (service.get('kind') == 'docker' and self.docker_state(service)['active']) or (service.get('kind') == 'compose' and self.compose_state(service)['active'])
-                if running:
+                if service['id'] in self.local_busy or self.active(service['id']):
                     self.stop(service['id'])
             except Exception as error:
                 logging.error('Stop on shutdown failed for %s: %s', service['name'], error)
@@ -754,35 +911,66 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
             return self.compose_action(service_id, 'stop')
         if self.is_remote(service_id):
             return self.remote_action(service_id, 'stop')
-        with self.lock:
-            self.restarts.pop(service_id, None)
-            self.check_group_busy(service_id)
-            service = self.service(service_id)
+        with self.local_operation(service_id):
+            with self.lock:
+                self.restarts.pop(service_id, None)
+                service = dict(self.service(service_id))
             process = self.owned(service)
             if process:
-                # Capture descendants before killing the tree for post-stop verification.
-                descendants = process.children(recursive=True)
-                result = subprocess.run(['taskkill.exe', '/F', '/T', '/PID', str(process.pid)], stdin=subprocess.DEVNULL, capture_output=True, timeout=20, creationflags=0x08000000)
-                if result.returncode and self.owned(service):
-                    raise RuntimeError('종료에 실패했습니다. 프로세스 권한을 확인해 주세요.')
-                for child in descendants:
-                    try:
-                        if child.is_running():
-                            child.kill()
-                    except psutil.NoSuchProcess:
-                        pass
-                # Windows can retain process and log handles briefly after taskkill returns.
-                _, alive = psutil.wait_procs([process, *descendants], timeout=5)
-                if any(target.is_running() for target in alive):
-                    raise RuntimeError('프로세스 종료 상태를 확인해 주세요.')
+                self.end_process_tree(process)
             self.sync_service_log(service_id)
-            service.update(runtime=None, error='')
-            if not self.member_group(service_id):
-                self.set_pad_desired(service_id, 'stopped')
-            self.samples.pop(service_id, None)
-            self._unhealthy_counts.pop(service_id, None)
-            self._last_unhealthy.discard(service_id)
-            self.save()
+            with self.lock:
+                self.service(service_id).update(runtime=None, error='')
+                if not self.member_group(service_id):
+                    self.set_pad_desired(service_id, 'stopped')
+                self.samples.pop(service_id, None)
+                self._unhealthy_counts.pop(service_id, None)
+                self._last_unhealthy.discard(service_id)
+                self.save()
+
+    def end_process_tree(self, process):
+        """End a process with everything it started.
+
+        A command that is just starting its server can start it while the tree is being ended. Each ended process is
+        therefore remembered, and its remaining children are ended until none are left. taskkill /T cannot do this:
+        it ends processes without telling which, so their late children could no longer be traced.
+        """
+        born = {}
+        pending = [process]
+        with contextlib.suppress(psutil.NoSuchProcess):
+            pending += process.children(recursive=True)
+        deadline = time.monotonic() + 15
+        while pending:
+            for member in pending:
+                try:
+                    born[member.pid] = member.create_time()
+                    member.kill()
+                except psutil.NoSuchProcess:
+                    pass
+                except psutil.AccessDenied:
+                    # Windows also denies access to a process that is already ending; the wait below tells them apart.
+                    pass
+            # Windows can retain process and log handles briefly after a process ends.
+            _, alive = psutil.wait_procs(pending, timeout=5)
+            if any(member.is_running() for member in alive):
+                raise RuntimeError('종료에 실패했습니다. 프로세스 권한을 확인해 주세요.')
+            if time.monotonic() >= deadline:
+                raise RuntimeError('프로세스 종료 상태를 확인해 주세요.')
+            pending = self.late_children(born)
+
+    @staticmethod
+    def late_children(born):
+        """Live processes started by an ended one. `born` maps the ended process ids to their creation times."""
+        late = []
+        for pid, parent_pid in psutil._ppid_map().items():
+            if parent_pid not in born or pid in born:
+                continue
+            with contextlib.suppress(psutil.Error):
+                child = psutil.Process(pid)
+                # Windows reuses ids: skip a child of a newer process that took over the ended one's id.
+                if child.create_time() >= born[parent_pid] and not psutil.pid_exists(parent_pid):
+                    late.append(child)
+        return late
 
     def snapshot(self):
         with self.lock:
@@ -808,7 +996,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                     status = 'error'
                 else:
                     status = 'stopped'
-                result.append({**{k: v for k, v in service.items() if k != 'runtime'}, **sample, 'status': status, 'desired': desired, 'pid': process.pid if process else None, 'external_pid': found['pid'] if found else None, 'active': bool(process), 'uptime': int(time.time() - process.create_time()) if process else 0})
+                result.append({**{k: v for k, v in service.items() if k != 'runtime'}, **sample, 'status': status, 'busy': service['id'] in self.local_busy, 'desired': desired, 'pid': process.pid if process else None, 'external_pid': found['pid'] if found else None, 'active': bool(process), 'uptime': int(time.time() - process.create_time()) if process else 0})
             return result
 
     def logs_offset(self, service_id, file=None, offset=None):
@@ -1033,224 +1221,221 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
         return 2 if (has_owned or docker_active or compose_active or busy) else 10
 
     def watch(self):
-        opener = build_opener(ProxyHandler({}))
-        last_purge = time.time()
-        last_listeners_time = 0
-        last_docker_poll = 0.0
-        was_actively_viewed = False
-        cached_ports = {}
+        state = WatchState()
         while not self.closed.is_set():
             self.wake.clear()
             self.stats['ticks'] += 1
-            if time.time() - last_purge > 3600:
-                last_purge = time.time()
-                try:
-                    self.purge_expired_logs()
-                except Exception:
-                    pass
-            now_time = time.time()
-            to_restart = []
-            with self.lock:
-                for sid, r in list(self.restarts.items()):
-                    if r.get('next_at') and now_time >= r['next_at']:
-                        if sid not in self.group_operations:
-                            to_restart.append(sid)
-            for sid in to_restart:
-                try:
-                    with self.lock:
-                        srv = next((s for s in self.config['services'] if s['id'] == sid), None)
-                        if srv and not self.owned(srv):
-                            r = self.restarts.get(sid)
-                            if r:
-                                r['next_at'] = 0
-                            self.start(sid, auto=True)
-                except Exception as error:
-                    logging.error('Auto restart execution failed for %s: %s', sid, error)
-                    with self.lock:
-                        srv = next((s for s in self.config['services'] if s['id'] == sid), None)
-                        if srv:
-                            srv.update(runtime=None, error=str(error))
-                            self.samples[sid] = {'status': 'error', 'message': str(error)}
-                            self.save()
-                            self.record_alert(sid, srv['name'], 'gave_up', with_error_line('자동 재시작에 실패했습니다.', str(error)))
-            with self.lock:
-                services = [dict(s) for s in self.config['services'] if s.get('kind', 'local') == 'local']
-                containers = [dict(s) for s in self.config['services'] if s.get('kind') == 'docker']
-                composes = [dict(s) for s in self.config['services'] if s.get('kind') == 'compose']
-                owned = self.owned_pids()
-            has_port = any(s.get('port') for s in services)
-            now = time.time()
-            actively_viewed = self.is_actively_viewed(now)
-            if has_port and (actively_viewed or now - last_listeners_time >= 10):
-                try:
-                    ports = self.listeners()
-                    self.stats['listener_calls'] += 1
-                    last_listeners_time = now
-                    cached_ports = ports
-                except (psutil.Error, OSError):
-                    ports = cached_ports
-            else:
-                ports = cached_ports
-            for service in services:
-                try:
-                    self.sync_service_log(service['id'])
-                except (OSError, KeyError):
-                    logging.warning('실행 중인 서비스 로그의 새 저장 위치를 확인해 주세요.')
-                process = self.owned(service)
-                if not process:
-                    found = self.external(service, ports, owned)
-                    with self.lock:
-                        # A stopped pad is only stopped while an unrelated program holds its port; the conflict
-                        # matters once this pad runs, and start refuses the busy port on its own.
-                        if found and found['kind'] == 'external':
-                            self.externals[service['id']] = found
-                        else:
-                            self.externals.pop(service['id'], None)
-                    with self.lock:
-                        current = next((s for s in self.config['services'] if s['id'] == service['id']), None)
-                        if current and current.get('runtime') == service.get('runtime') and current.get('runtime'):
-                            self.sync_service_log(service['id'])
-                            error_line = self.last_error_line(service['id'])
-                            policy = current.get('restart_policy', 'never')
-                            max_attempts = current.get('restart_max', 3)
-
-                            record = self.restarts.setdefault(service['id'], {'attempts': [], 'next_at': 0})
-                            now_time = time.time()
-                            record['attempts'] = [t for t in record['attempts'] if now_time - t < 600]
-
-                            can_restart = (
-                                policy == 'on-failure'
-                                and len(record['attempts']) < max_attempts
-                                and service['id'] not in self.group_operations
-                            )
-
-                            if can_restart:
-                                backoffs = [2, 4, 8, 16, 32, 60]
-                                delay = backoffs[min(len(record['attempts']), len(backoffs) - 1)]
-                                record['attempts'].append(now_time)
-                                record['next_at'] = now_time + delay
-                                attempt_num = len(record['attempts'])
-                                msg = f"{attempt_num}/{max_attempts} 재시작 대기 중"
-                                current.update(runtime=None, error=msg)
-                                self.samples[service['id']] = {
-                                    'status': 'restarting',
-                                    'message': msg,
-                                    'error_line': error_line,
-                                }
-                                self.save()
-                                self.record_alert(
-                                    service['id'],
-                                    service['name'],
-                                    'restarted',
-                                    msg
-                                )
-                            else:
-                                if policy == 'on-failure' and len(record['attempts']) >= max_attempts:
-                                    kind = 'gave_up'
-                                    error_msg = '재시작 한도를 초과했습니다. 로그를 확인해 주세요.'
-                                else:
-                                    kind = 'crashed'
-                                    error_msg = '프로세스가 종료되었습니다. 로그를 확인해 주세요.'
-                                current.update(runtime=None, error=error_msg)
-                                self._unhealthy_counts.pop(service['id'], None)
-                                self._last_unhealthy.discard(service['id'])
-                                self.samples[service['id']] = {
-                                    'status': 'error',
-                                    'message': error_msg,
-                                    'error_line': error_line,
-                                }
-                                self.save()
-                                self.record_alert(
-                                    service['id'],
-                                    service['name'],
-                                    kind,
-                                    with_error_line(error_msg, error_line)
-                                )
-                    continue
-                ready = True
-                message = ''
-                probe = self.local_ready(service, opener)
-                if probe is not None:
-                    ready = probe
-                if not ready:
-                    message = '응답을 확인하고 있습니다.'
-                try:
-                    processes = [process, *process.children(recursive=True)]
-                    memory = sum(p.memory_info().rss for p in processes if p.is_running()) / 1024**2
-                    cpu_time = sum(sum(p.cpu_times()[:2]) for p in processes if p.is_running())
-                    now = time.monotonic()
-                    previous = self.samples.get(service['id'], {})
-                    cpu = max(0, (cpu_time - previous.get('_cpu_time', cpu_time)) / max(0.1, now - previous.get('_sample_time', now)) * 100 / (psutil.cpu_count() or 1))
-                    age = time.time() - process.create_time()
-                    with self.lock:
-                        current = next((s for s in self.config['services'] if s['id'] == service['id']), None)
-                    # Another program holds the port while this pad runs, so the probe may answer for that program.
-                    listening = ports.get(service.get('port')) or set()
-                    conflict = bool(listening) and not listening & {p.pid for p in processes}
-                    if conflict:
-                        sample_status = 'conflict'
-                        self._unhealthy_counts[service['id']] = 0
-                    elif ready:
-                        sample_status = 'running'
-                        self._unhealthy_counts[service['id']] = 0
-                        self._last_unhealthy.discard(service['id'])
-                    elif age < 60:
-                        sample_status = 'starting'
-                        self._unhealthy_counts[service['id']] = 0
-                    else:
-                        self._unhealthy_counts[service['id']] += 1
-                        if self._unhealthy_counts[service['id']] >= 3:
-                            sample_status = 'unhealthy'
-                            if service['id'] not in self._last_unhealthy:
-                                self._last_unhealthy.add(service['id'])
-                                err_line = self.last_error_line(service['id'])
-                                self.record_alert(
-                                    service['id'],
-                                    service['name'],
-                                    'unhealthy',
-                                    with_error_line('응답 이상이 감지되었습니다.', err_line)
-                                )
-                        else:
-                            previous_status = self.samples.get(service['id'], {}).get('status', 'running')
-                            sample_status = previous_status if previous_status in ('running', 'starting') else 'running'
-                    with self.lock:
-                        current = next((s for s in self.config['services'] if s['id'] == service['id']), None)
-                        if current and current.get('runtime') == service.get('runtime'):
-                            self.samples[service['id']] = {'status': sample_status, 'memory': round(memory, 1), 'cpu': round(cpu, 1), 'message': message, '_cpu_time': cpu_time, '_sample_time': now}
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
-            now_docker = time.time()
-            became_viewed = actively_viewed and not was_actively_viewed
-            if became_viewed:
-                with self.lock:
-                    self._docker_fail_count = 0
-            docker_interval = self.docker_poll_interval(actively_viewed, containers, composes)
-            if docker_interval is not None and (
-                docker_interval == 0
-                or (became_viewed and now_docker - last_docker_poll >= 2)
-                or now_docker - last_docker_poll >= docker_interval
-            ):
-                if self.poll_docker_services(containers, composes):
-                    last_docker_poll = time.time()
-            was_actively_viewed = actively_viewed
-            self.notify_services()
-            now_wall = time.time()
-            if self.last_history_tick == 0 or now_wall - self.last_history_tick >= 10:
-                self.last_history_tick = now_wall
-                with self.lock:
-                    for s in services:
-                        sid = s['id']
-                        proc = self.owned(s)
-                        if proc:
-                            samp = self.samples.get(sid, {})
-                            c = round(float(samp.get('cpu', 0.0)), 1)
-                            m = round(float(samp.get('memory', 0.0)), 1)
-                        else:
-                            c = 0.0
-                            m = 0.0
-                        self.history.setdefault(sid, deque(maxlen=60)).append((c, m))
-            interval = self.watch_interval()
+            try:
+                self.watch_tick(state)
+                state.reported = None
+                interval = self.watch_interval()
+            except Exception as error:
+                # One failed pass (a locked settings file, a process that vanished) must not end monitoring for good.
+                interval = 5
+                if repr(error) != state.reported:
+                    state.reported = repr(error)
+                    logging.exception('Monitoring pass failed')
             self.wake.wait(interval)
+        state.probe_pool.shutdown(wait=False, cancel_futures=True)
+
+    def probe_running(self, state, services):
+        """Check every running service at once: {id: True, False or None}. None means its answer is still on the way.
+
+        A server that hangs keeps its own check waiting for seconds; the pass and the other pads go on without it.
+        """
+        running = {}
+        for service in services:
+            key = (service['id'], (service.get('runtime') or {}).get('pid'))
+            running[key] = state.probes.get(key) or state.probe_pool.submit(self.local_ready, service, state.opener)
+        wait(running.values(), timeout=1)
+        state.probes = {key: future for key, future in running.items() if not future.done()}
+        # local_ready() itself answers None for a service without a check, which counts as ready.
+        return {key[0]: future.result() is not False if future.done() else None for key, future in running.items()}
+
+    def watch_tick(self, state):
+        if time.time() - state.last_purge > 3600:
+            state.last_purge = time.time()
+            self.backup_config()
+            self.purge_expired_logs()
+        self.run_due_restarts()
+        with self.lock:
+            services = [dict(s) for s in self.config['services'] if s.get('kind', 'local') == 'local']
+            containers = [dict(s) for s in self.config['services'] if s.get('kind') == 'docker']
+            composes = [dict(s) for s in self.config['services'] if s.get('kind') == 'compose']
+        trees = self.process_trees(services)
+        owned = {process.pid for tree in trees.values() for process in tree}
+        now = time.time()
+        viewed = self.is_actively_viewed(now)
+        if any(s.get('port') for s in services) and (viewed or now - state.last_listeners >= 10):
+            try:
+                state.ports = self.listeners()
+                self.stats['listener_calls'] += 1
+                state.last_listeners = now
+            except (psutil.Error, OSError):
+                pass
+        ready = self.probe_running(state, [s for s in services if s['id'] in trees])
+        for service in services:
+            try:
+                self.watch_service(service, trees.get(service['id']), state.ports, owned, ready.get(service['id']))
+            except Exception as error:
+                logging.warning('Monitoring %s failed: %s', service['id'], error)
+        became_viewed = viewed and not state.viewed
+        state.viewed = viewed
+        self.watch_containers(state, containers, composes, viewed, became_viewed)
+        self.notify_services()
+        self.record_history(services)
+
+    def run_due_restarts(self):
+        now = time.time()
+        with self.lock:
+            due = [sid for sid, record in self.restarts.items()
+                   if record.get('next_at') and now >= record['next_at'] and sid not in self.group_operations and sid not in self.local_busy]
+        for sid in due:
+            try:
+                with self.lock:
+                    service = next((s for s in self.config['services'] if s['id'] == sid), None)
+                    record = self.restarts.get(sid)
+                    if not record:
+                        continue
+                    record['next_at'] = 0
+                if service and not self.owned(service):
+                    self.start(sid, auto=True)
+            except Exception as error:
+                logging.error('Auto restart execution failed for %s: %s', sid, error)
+                with self.lock:
+                    service = next((s for s in self.config['services'] if s['id'] == sid), None)
+                    if service:
+                        service.update(runtime=None, error=str(error))
+                        self.samples[sid] = {'status': 'error', 'message': str(error)}
+                        self.save()
+                        self.record_alert(sid, service['name'], 'gave_up', with_error_line('자동 재시작에 실패했습니다.', str(error)))
+
+    def watch_service(self, service, tree, ports, owned, ready):
+        sid = service['id']
+        try:
+            self.sync_service_log(sid)
+        except (OSError, KeyError):
+            logging.warning('실행 중인 서비스 로그의 새 저장 위치를 확인해 주세요.')
+        process = self.owned(service)
+        if not process:
+            found = self.check_external(service, ports, owned)
+            with self.lock:
+                # A stopped pad is only stopped while an unrelated program holds its port; the conflict
+                # matters once this pad runs, and start refuses the busy port on its own.
+                if found and found['kind'] == 'external':
+                    self.externals[sid] = found
+                else:
+                    self.externals.pop(sid, None)
+                current = next((s for s in self.config['services'] if s['id'] == sid), None)
+                # A pad being stopped ends on purpose; the stop itself clears the runtime.
+                if current and current.get('runtime') and current['runtime'] == service.get('runtime') and sid not in self.local_busy:
+                    self.handle_exit(current)
+            return
+        try:
+            self.sample_running(service, process, tree or [process], ready, ports)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    def handle_exit(self, service):
+        """Record a process that ended on its own and plan the next automatic restart. Called with the engine lock held."""
+        sid = service['id']
+        self.sync_service_log(sid)
+        error_line = self.last_error_line(sid)
+        policy = service.get('restart_policy', 'never')
+        max_attempts = service.get('restart_max', 3)
+        now = time.time()
+        attempts = [t for t in self.restarts.get(sid, {}).get('attempts', []) if now - t < 600]
+        if policy == 'on-failure' and len(attempts) < max_attempts and sid not in self.group_operations:
+            backoffs = [2, 4, 8, 16, 32, 60]
+            delay = backoffs[min(len(attempts), len(backoffs) - 1)]
+            attempts.append(now)
+            self.restarts[sid] = {'attempts': attempts, 'next_at': now + delay}
+            message = f"{len(attempts)}/{max_attempts} 재시작 대기 중"
+            service.update(runtime=None, error=message)
+            self.samples[sid] = {'status': 'restarting', 'message': message, 'error_line': error_line}
+            self.save()
+            self.record_alert(sid, service['name'], 'restarted', message)
+            return
+        self.restarts[sid] = {'attempts': attempts, 'next_at': 0}
+        if policy == 'on-failure' and len(attempts) >= max_attempts:
+            kind, message = 'gave_up', '재시작 한도를 초과했습니다. 로그를 확인해 주세요.'
+        else:
+            kind, message = 'crashed', '프로세스가 종료되었습니다. 로그를 확인해 주세요.'
+        service.update(runtime=None, error=message)
+        self._unhealthy_counts.pop(sid, None)
+        self._last_unhealthy.discard(sid)
+        self.samples[sid] = {'status': 'error', 'message': message, 'error_line': error_line}
+        self.save()
+        self.record_alert(sid, service['name'], kind, with_error_line(message, error_line))
+
+    def sample_running(self, service, process, tree, ready, ports):
+        sid = service['id']
+        memory = cpu_time = 0
+        for member in tree:
+            try:
+                usage = member.memory_info().rss, sum(member.cpu_times()[:2])
+            except psutil.Error:
+                continue  # A short-lived child ended between the snapshot and this reading.
+            memory += usage[0] / 1024**2
+            cpu_time += usage[1]
+        now = time.monotonic()
+        previous = self.samples.get(sid, {})
+        cpu = max(0, (cpu_time - previous.get('_cpu_time', cpu_time)) / max(0.1, now - previous.get('_sample_time', now)) * 100 / (psutil.cpu_count() or 1))
+        age = time.time() - process.create_time()
+        # Another program holds the port while this pad runs, so the probe may answer for that program.
+        listening = ports.get(service.get('port')) or set()
+        with self.lock:
+            current = next((s for s in self.config['services'] if s['id'] == sid), None)
+            if not current or current.get('runtime') != service.get('runtime'):
+                return
+            if listening and not listening & {member.pid for member in tree}:
+                status = 'conflict'
+                self._unhealthy_counts[sid] = 0
+            elif ready is None:
+                status = previous.get('status', 'starting')
+            elif ready:
+                status = 'running'
+                self._unhealthy_counts[sid] = 0
+                self._last_unhealthy.discard(sid)
+            elif age < 60:
+                status = 'starting'
+                self._unhealthy_counts[sid] = 0
+            else:
+                self._unhealthy_counts[sid] += 1
+                if self._unhealthy_counts[sid] >= 3:
+                    status = 'unhealthy'
+                    if sid not in self._last_unhealthy:
+                        self._last_unhealthy.add(sid)
+                        self.record_alert(sid, service['name'], 'unhealthy', with_error_line('응답 이상이 감지되었습니다.', self.last_error_line(sid)))
+                else:
+                    status = previous.get('status') if previous.get('status') in ('running', 'starting') else 'running'
+            self.samples[sid] = {'status': status, 'memory': round(memory, 1), 'cpu': round(cpu, 1), 'message': previous.get('message', '') if ready is None else '' if ready else '응답을 확인하고 있습니다.', '_cpu_time': cpu_time, '_sample_time': now}
+
+    def watch_containers(self, state, containers, composes, viewed, became_viewed):
+        now = time.time()
+        if became_viewed:
+            with self.lock:
+                self._docker_fail_count = 0
+        interval = self.docker_poll_interval(viewed, containers, composes)
+        if interval is None:
+            return
+        waited = now - state.last_docker_poll
+        if (interval == 0 or waited >= interval or (became_viewed and waited >= 2)) and self.poll_docker_services(containers, composes):
+            state.last_docker_poll = time.time()
+
+    def record_history(self, services):
+        now = time.time()
+        if self.last_history_tick and now - self.last_history_tick < 10:
+            return
+        self.last_history_tick = now
+        with self.lock:
+            registered = {s['id'] for s in self.config['services']}
+            for service in services:
+                sid = service['id']
+                if sid not in registered:
+                    continue
+                sample = self.samples.get(sid, {}) if self.owned(service) else {}
+                self.history.setdefault(sid, deque(maxlen=60)).append((round(float(sample.get('cpu', 0.0)), 1), round(float(sample.get('memory', 0.0)), 1)))
 
     def service_history(self, pad_id):
         with self.lock:

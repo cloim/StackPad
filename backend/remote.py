@@ -1,5 +1,6 @@
 """Remote Linux services run registered commands through the user's OpenSSH client; nothing is installed remotely."""
 import ipaddress
+import logging
 import os
 import re
 import shutil
@@ -300,20 +301,26 @@ class RemoteServices:
                 if state is not None:
                     state['in_flight'] = False
 
+    def check_due_remotes(self):
+        now = time.monotonic()
+        with self.lock:
+            for service in self.config['services']:
+                if not self.is_remote_service(service) or service['id'] in self.remote_busy:
+                    continue
+                state = self.remote_states.setdefault(service['id'], {'status': 'checking'})
+                if state.get('in_flight'):
+                    continue
+                interval = 3 if now < state.get('fast_until', 0) else 15
+                if state.get('probed') is None or now - state['probed'] >= interval:
+                    self.remote_pool.submit(self.probe, service['id'])
+                    state.update(in_flight=True, probed=now)
+
     def watch_remote(self):
         while True:
-            now = time.monotonic()
-            with self.lock:
-                for service in self.config['services']:
-                    if not self.is_remote_service(service) or service['id'] in self.remote_busy:
-                        continue
-                    state = self.remote_states.setdefault(service['id'], {'status': 'checking'})
-                    if state.get('in_flight'):
-                        continue
-                    interval = 3 if now < state.get('fast_until', 0) else 15
-                    if state.get('probed') is None or now - state['probed'] >= interval:
-                        state.update(in_flight=True, probed=now)
-                        self.remote_pool.submit(self.probe, service['id'])
+            try:
+                self.check_due_remotes()
+            except Exception:
+                logging.exception('Remote monitoring pass failed')
             if self.closed.wait(1):
                 break
         self.remote_pool.shutdown(wait=False, cancel_futures=True)
