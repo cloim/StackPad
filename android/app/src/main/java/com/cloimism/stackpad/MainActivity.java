@@ -12,6 +12,7 @@ import com.cloimism.stackpad.widget.WidgetStore;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.CapConfig;
+import com.getcapacitor.WebViewListener;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.URI;
@@ -25,6 +26,8 @@ public class MainActivity extends BridgeActivity {
     public static final String OFFLINE_PAGE = "offline.html";
     public static final String ACTION_OPEN_PAD = "com.cloimism.stackpad.OPEN_PAD";
     public static final String EXTRA_ALERT_SECRET = "alert_secret";
+    private boolean pageLoaded;
+    private String pendingScript;
     private static final Pattern PAD_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
 
     @Override
@@ -52,6 +55,17 @@ public class MainActivity extends BridgeActivity {
                         return true;
                     }
                     return super.shouldOverrideUrlLoading(view, request);
+                }
+            });
+        }
+        if (bridge != null) {
+            // A script sent before the page has loaded is lost, so a tap that starts the app waits for it.
+            bridge.addWebViewListener(new WebViewListener() {
+                @Override
+                public void onPageLoaded(WebView webView) {
+                    pageLoaded = true;
+                    if (pendingScript != null) webView.evaluateJavascript(pendingScript, null);
+                    pendingScript = null;
                 }
             });
         }
@@ -127,7 +141,9 @@ public class MainActivity extends BridgeActivity {
         if (padId == null || !PAD_ID_PATTERN.matcher(padId).matches()) {
             return null;
         }
-        return "window.dispatchEvent(new CustomEvent('select-pad', { detail: " + quoteJsString(padId) + " }));";
+        String id = quoteJsString(padId);
+        // The value waits for a screen that is still starting; a running screen takes the event and clears the value.
+        return "window.stackpadAlertPad = " + id + "; window.dispatchEvent(new CustomEvent('select-pad', { detail: " + id + " }));";
     }
 
     private void handleIntent(Intent intent) {
@@ -140,8 +156,13 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         String script = buildSelectPadScript(intent.getStringExtra("pad_id"));
-        if (script != null && getBridge() != null && getBridge().getWebView() != null) {
+        // Handle each tap once; recreating the activity delivers the same intent again.
+        intent.removeExtra("pad_id");
+        if (script == null || getBridge() == null || getBridge().getWebView() == null) return;
+        if (pageLoaded) {
             getBridge().getWebView().post(() -> getBridge().getWebView().evaluateJavascript(script, null));
+        } else {
+            pendingScript = script;
         }
     }
 }

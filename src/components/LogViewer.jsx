@@ -25,6 +25,7 @@ export function LogViewer({ rawLogs, serviceName, loading, targetErrorLine }) {
 
   const containerRef = useRef(null);
   const followRef = useRef(true);
+  const shownTarget = useRef(null);
 
   // ResizeObserver for dynamic container height
   useEffect(() => {
@@ -87,13 +88,15 @@ export function LogViewer({ rawLogs, serviceName, loading, targetErrorLine }) {
     }
   }, [search]);
 
-  // If targetErrorLine is provided, find and scroll to it
+  // Scroll to targetErrorLine once; new log lines and the error filter must not pull the reader back to it.
   useEffect(() => {
-    if (!targetErrorLine || !parsedLines.length) return;
+    if (!targetErrorLine) shownTarget.current = null;
+    if (!targetErrorLine || shownTarget.current === targetErrorLine || !parsedLines.length) return;
     const cleanTarget = stripAnsi(targetErrorLine).trim();
     if (!cleanTarget) return;
     const foundIdx = parsedLines.findIndex(l => l.plain.includes(cleanTarget));
     if (foundIdx !== -1) {
+      shownTarget.current = targetErrorLine;
       followRef.current = false;
       if (onlyErrors) setOnlyErrors(false);
       setTimeout(() => {
@@ -109,7 +112,7 @@ export function LogViewer({ rawLogs, serviceName, loading, targetErrorLine }) {
     if (followRef.current && containerRef.current) {
       containerRef.current.scrollTop = containerRef.current.scrollHeight;
     }
-  }, [filteredLines.length]);
+  }, [filteredLines]); // The line count stays the same once the buffer is full.
 
   function handleScroll(e) {
     const el = e.currentTarget;
@@ -127,16 +130,19 @@ export function LogViewer({ rawLogs, serviceName, loading, targetErrorLine }) {
     containerRef.current.scrollTop = targetScroll;
   }
 
+  // The number of matches can shrink when old lines leave the buffer or the filter changes.
+  const currentMatch = Math.min(activeMatch, Math.max(0, matches.length - 1));
+
   function nextMatch() {
     if (!matches.length) return;
-    const next = (activeMatch + 1) % matches.length;
+    const next = (currentMatch + 1) % matches.length;
     setActiveMatch(next);
     scrollToFilteredIndex(matches[next]);
   }
 
   function prevMatch() {
     if (!matches.length) return;
-    const prev = (activeMatch - 1 + matches.length) % matches.length;
+    const prev = (currentMatch - 1 + matches.length) % matches.length;
     setActiveMatch(prev);
     scrollToFilteredIndex(matches[prev]);
   }
@@ -199,7 +205,7 @@ export function LogViewer({ rawLogs, serviceName, loading, targetErrorLine }) {
           {search && (
             <div className="flex items-center gap-0.5 text-[11px] opacity-80">
               <span className="mr-1 tabular-nums">
-                {matches.length > 0 ? `${activeMatch + 1}/${matches.length}` : t('0개')}
+                {matches.length > 0 ? `${currentMatch + 1}/${matches.length}` : t('0개')}
               </span>
               <button
                 type="button"
@@ -255,7 +261,7 @@ export function LogViewer({ rawLogs, serviceName, loading, targetErrorLine }) {
           >
             {visibleLines.map((item, relIdx) => {
               const actualIdx = startIndex + relIdx;
-              const isCurrentMatch = matches.length > 0 && matches[activeMatch] === actualIdx;
+              const isCurrentMatch = matches.length > 0 && matches[currentMatch] === actualIdx;
               return (
                 <div
                   key={item.id}

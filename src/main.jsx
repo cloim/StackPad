@@ -16,7 +16,7 @@ import { Toaster } from './components/Toast.jsx';
 import { Tooltip } from './components/Tooltip.jsx';
 import { DndContext, DragOverlay, KeyboardSensor, PointerSensor, useDraggable, useDroppable, useSensor, useSensors } from '@dnd-kit/core';
 import { SignIn } from './components/SignIn.jsx';
-import { appVersion, clearNativeSession, connectWidget, disconnectWidget, getAlertStatus, isNative, loadServer, nativeHeaders, serverOrigin, setAlertStatus } from './native.js';
+import { appVersion, clearNativeSession, connectWidget, disconnectWidget, getAlertStatus, isNative, loadServer, nativeHeaders, onAlertPad, serverOrigin, setAlertStatus } from './native.js';
 import { PairPhone } from './components/PairPhone.jsx';
 import './theme.css';
 import './components/Modal/modal.css';
@@ -221,7 +221,7 @@ function PadMoveHandle({ pad, disabled }) {
   return <Tooltip content={t('끌거나 스페이스 키를 눌러 빈 패드로 옮길 수 있어요')}><button ref={setNodeRef} {...attributes} {...listeners} data-pad-move className="absolute top-[5px] left-2.5 h-[30px] w-[calc(100%-48px)] cursor-grab touch-none select-none justify-start truncate rounded-[5px] border-0 bg-transparent px-[3px] py-0 text-left text-[16px] font-medium text-ink hover:bg-[#cdd2c344] hover:text-[#354a37] focus-visible:outline-focus focus-visible:outline-offset-0 active:cursor-grabbing max-tablet:top-[3px] max-tablet:left-[7px] max-tablet:h-7 max-tablet:w-[calc(100%-42px)] max-tablet:text-[12px]" disabled={disabled} aria-label={t('{0} 자리 이동', pad.name)}>{pad.name}</button></Tooltip>;
 }
 
-function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, links, loading, settings, refresh, onError, connected, local, scenes = [], sceneProgress = {}, groupProgress = {}, schedules = [], onOpenSceneManager }) {
+function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, links, loading, settings, refresh, onError, connected, local, scenes = [], sceneProgress = {}, groupProgress = {}, schedules = [], onOpenSceneManager, alertPad, onAlertPadShown }) {
   const [selected, setSelected] = useState(null);
   const [padEditor, setPadEditor] = useState(null);
   const [busy, setBusy] = useState(new Set());
@@ -277,6 +277,14 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
   const current = pads.find(s => s.id === selected);
   const detailServices = current ? (current.isGroup ? current.members : [current]) : [];
   useEffect(() => { setSelected(null); setPadMenu(null); setPadEditor(null); }, [padsetId]);
+  // A tapped phone alert names a pad or one service of a combined pad, possibly in another pad set.
+  useEffect(() => {
+    if (!alertPad || loading) return;
+    const pad = pads.find(p => p.id === alertPad || p.member_ids?.includes(alertPad));
+    if (pad && pad.padset_id !== padsetId && padsets.some(set => set.id === pad.padset_id)) { onPadsetChange(pad.padset_id); return; }
+    if (pad) { setSelected(pad.id); setComponentId(pad.id === alertPad ? null : alertPad); setTargetError(null); }
+    onAlertPadShown();
+  }, [alertPad, loading, padsetId]);
   const menuPad = padMenu && pads.find(s => s.id === padMenu.id);
   // This PC opens development pads on localhost; other devices and production pads use the domain URL.
   const menuLinks = menuPad ? links[menuPad.id] || {} : {};
@@ -927,6 +935,8 @@ function App() {
   const [toasts, setToasts] = useState([]);
   const [discardSettings, setDiscardSettings] = useState(false);
   const settingsDirty = useRef(false);
+  const [alertPad, setAlertPad] = useState(null);
+  useEffect(() => onAlertPad(id => { setAlertPad(id); if (!settingsDirty.current) setPanel(null); }), []);
   const [panel, setPanel] = useState(window.location.pathname === '/settings' ? 'settings' : null);
   const [settingsCategory, setSettingsCategory] = useState('general');
   const inFlight = useRef(false);
@@ -1066,7 +1076,7 @@ function App() {
         <Tooltip content={t('환경 설정')}><button className="tool-button" onClick={() => { setSettingsCategory('general'); setPanel('settings'); }} aria-label={t('환경 설정')}><Gear size={17} /></button></Tooltip>
       </div>
     </header>
-    <main className="min-h-0 flex-1 overflow-hidden pt-3" aria-label={t('서비스 패드')}><Deck {...{ padsets, padsetId, onPadsetChange, widget, services, groups, links, loading, settings, refresh, onError, connected, scenes, sceneProgress, groupProgress, schedules }} onOpenSceneManager={() => setSceneManager(true)} local={auth.local} /></main>
+    <main className="min-h-0 flex-1 overflow-hidden pt-3" aria-label={t('서비스 패드')}><Deck {...{ alertPad, onAlertPadShown: () => setAlertPad(null), padsets, padsetId, onPadsetChange, widget, services, groups, links, loading, settings, refresh, onError, connected, scenes, sceneProgress, groupProgress, schedules }} onOpenSceneManager={() => setSceneManager(true)} local={auth.local} /></main>
     {widgetEditor && padset && <WidgetEditor key={padsetId} padset={padset} widget={widget} api={api} onSaved={onWidgetSaved} onClose={() => setWidgetEditor(false)} onError={onError} />}
     <Modal isOpen={sceneManager} onClose={() => setSceneManager(false)} title={t('흐름 관리')} size="lg" storageKey="scene-manager">
       {sceneManager && <SceneSettings {...{ scenes, services, groups, colors, colorNames, api, refresh, onError }} />}

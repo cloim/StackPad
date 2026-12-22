@@ -27,7 +27,8 @@ public class MainActivityTest {
     public void buildSelectPadScript_acceptsValidPadIds() {
         String script = MainActivity.buildSelectPadScript("abc123_def-456");
         assertNotNull(script);
-        assertTrue(script.contains("\"abc123_def-456\""));
+        assertTrue(script.contains("window.stackpadAlertPad = \"abc123_def-456\""));
+        assertTrue(script.contains("detail: \"abc123_def-456\""));
     }
 
     @Test

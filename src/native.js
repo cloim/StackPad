@@ -88,6 +88,19 @@ export async function forgetServer() {
   await WidgetBridge.clearServer();
 }
 
+// 휴대폰 알림을 누르면 MainActivity가 패드 ID를 남기고 select-pad 이벤트를 보낸다. 앱이 막 켜졌다면 화면이 준비되기 전에
+// 도착하므로 남겨 둔 값도 확인한다.
+export function onAlertPad(open) {
+  const take = event => {
+    const id = event?.detail || window.stackpadAlertPad;
+    window.stackpadAlertPad = null;
+    if (typeof id === 'string' && id) open(id);
+  };
+  take();
+  window.addEventListener('select-pad', take);
+  return () => window.removeEventListener('select-pad', take);
+}
+
 // 홈 화면 위젯은 사용량만 읽는 기기 토큰으로 엔진에 접속한다. 해제되었거나 없으면 새로 발급해 네이티브 저장소에 둔다.
 export async function connectWidget(api) {
   if (!isNative) return;
