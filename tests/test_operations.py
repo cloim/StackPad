@@ -1,10 +1,12 @@
 """Starting and stopping a pad must not hold up the rest of the engine, and monitoring must survive failures."""
+import contextlib
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from collections import deque
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -127,17 +129,39 @@ class ConcurrentOperationTests(OperationCase):
 
 
 class EndTreeTests(OperationCase):
-    def test_child_started_while_its_parent_ends_is_ended_too(self):
-        # The child is missing from the first look at the tree, as when a pad stops right after starting.
-        code = "import subprocess, sys, time; print(subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']).pid, flush=True); time.sleep(60)"
-        parent = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, creationflags=0x08000000)
-        self.addCleanup(parent.wait, 10)
-        self.addCleanup(parent.stdout.close)
-        child = psutil.Process(int(parent.stdout.readline()))
-        self.addCleanup(lambda: child.is_running() and child.kill())
-        with patch.object(psutil.Process, 'children', return_value=[]):
+    def test_nothing_survives_a_stop_while_the_tree_is_still_growing(self):
+        # Each level starts the next one, so a stop at any moment meets processes about to start another.
+        mark = f'tree-{uuid.uuid4().hex}'
+        code = ("import subprocess, sys, time; level = int(sys.argv[2]); "
+                "level and subprocess.Popen([sys.executable, '-c', sys.argv[3], sys.argv[1], str(level - 1), sys.argv[3]]); time.sleep(60)")
+
+        def left():
+            found = []
+            for process in psutil.process_iter(['name']):
+                with contextlib.suppress(psutil.Error):
+                    if process.info['name'] == 'python.exe' and mark in process.cmdline():
+                        found.append(process)
+            return found
+
+        self.addCleanup(lambda: [p.kill() for p in left()])
+        for delay in (0, .03, .06, .1, .15, .2, .3, .5):
+            parent = subprocess.Popen([sys.executable, '-c', code, mark, '3', code], stdin=subprocess.DEVNULL, creationflags=0x08000000)
+            time.sleep(delay)
             self.engine.end_process_tree(psutil.Process(parent.pid))
-        self.assertFalse(child.is_running())
+            parent.wait(10)
+            time.sleep(.2)
+            self.assertEqual(left(), [], delay)
+
+    def test_a_tree_that_cannot_be_ended_is_not_left_paused(self):
+        process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL, creationflags=0x08000000)
+        self.addCleanup(process.wait, 10)
+        self.addCleanup(process.kill)
+        target = psutil.Process(process.pid)
+        with patch.object(psutil.Process, 'kill', side_effect=psutil.AccessDenied(process.pid)), \
+                patch('engine.psutil.wait_procs', side_effect=lambda members, timeout: ([], members)):
+            with self.assertRaises(RuntimeError):
+                self.engine.end_process_tree(target)
+        self.assertNotEqual(target.status(), psutil.STATUS_STOPPED)
 
     def test_process_that_cannot_be_ended_is_reported(self):
         process = MagicMock(pid=4_000_000_000)

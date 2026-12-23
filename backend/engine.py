@@ -931,14 +931,12 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
     def end_process_tree(self, process):
         """End a process with everything it started.
 
-        A command that is just starting its server can start it while the tree is being ended. Each ended process is
-        therefore remembered, and its remaining children are ended until none are left. taskkill /T cannot do this:
-        it ends processes without telling which, so their late children could no longer be traced.
+        A command that is just starting its server can start it while the tree is being ended, and some programs (the
+        python.exe of a virtual environment) take their child with them, which hides the grandchildren. The tree is
+        therefore paused first, so that nothing new can appear, and then ended as a whole. taskkill /T cannot do this.
         """
         born = {}
-        pending = [process]
-        with contextlib.suppress(psutil.NoSuchProcess):
-            pending += process.children(recursive=True)
+        pending = self.pause_tree(process)
         deadline = time.monotonic() + 15
         while pending:
             for member in pending:
@@ -952,11 +950,35 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                     pass
             # Windows can retain process and log handles briefly after a process ends.
             _, alive = psutil.wait_procs(pending, timeout=5)
-            if any(member.is_running() for member in alive):
+            alive = [member for member in alive if member.is_running()]
+            if alive:
+                for member in alive:
+                    with contextlib.suppress(psutil.Error):
+                        member.resume()
                 raise RuntimeError('종료에 실패했습니다. 프로세스 권한을 확인해 주세요.')
             if time.monotonic() >= deadline:
                 raise RuntimeError('프로세스 종료 상태를 확인해 주세요.')
             pending = self.late_children(born)
+
+    @staticmethod
+    def pause_tree(process):
+        """Pause a process and everything it started, parents first. Returns them all."""
+        members, found = {}, [process]
+        while found:
+            for member in found:
+                members[member.pid] = member
+                # One that cannot be paused can still be ended; its late children are looked for afterwards.
+                with contextlib.suppress(psutil.Error):
+                    member.suspend()
+            found = []
+            for pid, parent_pid in psutil._ppid_map().items():
+                if parent_pid in members and pid not in members:
+                    with contextlib.suppress(psutil.Error):
+                        child = psutil.Process(pid)
+                        # An older process only shows the id of a former parent that Windows gave out again.
+                        if child.create_time() >= members[parent_pid].create_time():
+                            found.append(child)
+        return list(members.values())
 
     @staticmethod
     def late_children(born):
