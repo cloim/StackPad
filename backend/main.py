@@ -50,7 +50,7 @@ from system_metrics import SystemMetrics
 
 
 # Keep in step with package.json; tests/test_version.py checks it.
-VERSION = '1.1.58'
+VERSION = '1.1.59'
 TAILSCALE_CHECK_SECONDS = 60
 COMPRESSED_TYPES = {'.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json'}
 
