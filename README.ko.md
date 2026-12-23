@@ -63,6 +63,8 @@ StackPad는 `http://127.0.0.1:48731`에서 작은 관리 엔진을 실행하고,
 - StackPad 밖에서 실행한 서버는 **외부 실행**으로 표시되고, 누르면 StackPad가 넘겨받습니다.
 - **환경 설정 > 일반**: 언어, Windows 로그인 시 자동 실행, 로그 보관 기간, AI 사용량, 저장 폴더
 - 설정은 저장 폴더의 `config.backup.json`에 백업되며, 설정 파일이 손상되면 백업으로 복구합니다. 삭제한 패드의 로그는 로그 보관 기간이 끝날 때까지 남습니다.
+- 서비스 로그는 `services\<패드 ID>\logs`에 날짜별로 남습니다. 오래 실행 중인 서비스의 로그는 날짜가 바뀌거나 10 MB를 넘으면 재시작 없이 `2026-01-31.1.log`처럼 나뉘고, 나뉜 파일마다 보관 기간이 적용됩니다. 실행 중인 로그 파일은 탐색기에서 실제 디스크 사용량보다 크게 보일 수 있습니다.
+- 관리 엔진이 예기치 않게 종료되면 실행 중인 StackPad 앱이 엔진을 다시 시작합니다. 실행 중이던 서비스는 유지되고, 꺼 둔 패드는 그대로 꺼져 있습니다.
 - 트레이 메뉴: 열기, 창 닫기(엔진과 서비스 유지), 완전 종료(서비스 유지 또는 모두 중지), 업데이트 설치
 
 ## 명령줄
@@ -122,6 +124,7 @@ npm run dev                         # 화면 개발 서버, /api는 엔진으로
 .venv\Scripts\python backend\main.py --data-dir .test-data --port 48731
 .venv\Scripts\python -m unittest discover tests
 node scripts/log-viewer-ui-test.mjs  # 로그 뷰어와 휴대폰 알림 열기, npm run build 뒤에 실행
+python scripts/engine-recovery-test.py  # 엔진을 강제로 종료해 자동 복구 확인
 node scripts/i18n-check.mjs         # 모든 화면 문구의 영어 번역 확인
 python scripts/build.py             # release/StackPad에 포터블 빌드
 python scripts/build-android.py     # Android APK, ANDROID_HOME과 JAVA_HOME 필요

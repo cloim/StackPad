@@ -63,6 +63,8 @@ Settings, logs and sign-in records are stored in `%USERPROFILE%\.config\stackpad
 - A server you started outside StackPad shows as **Running outside**; tap it to let StackPad take it over.
 - **Settings > General**: language, start with Windows, log retention, AI usage, and the storage folder.
 - StackPad keeps a backup of its settings (`config.backup.json` in the storage folder) and restores it when the settings file is damaged. Logs of a deleted pad stay until the log retention period ends.
+- Service logs are kept by day in `services\<pad ID>\logs`. The log of a service that keeps running is split when the day changes or it exceeds 10 MB, without a restart, into files such as `2026-01-31.1.log`; each expires on its own. Explorer can show the log in use larger than the disk space it takes.
+- If the engine ends unexpectedly, the running StackPad app starts it again. Running services are kept and stopped pads stay stopped.
 - Tray menu: open, close the window (engine and services keep running), quit StackPad (optionally stopping every service), and install updates.
 
 ## Command line
@@ -123,6 +125,7 @@ npm run dev                         # web screen with hot reload, proxies /api t
 .venv\Scripts\python backend\main.py --data-dir .test-data --port 48731
 .venv\Scripts\python -m unittest discover tests
 node scripts/log-viewer-ui-test.mjs  # log viewer and phone alert taps, after npm run build
+python scripts/engine-recovery-test.py  # end the engine without warning and check its recovery
 node scripts/i18n-check.mjs         # every UI message has an English translation
 python scripts/build.py             # portable build in release/StackPad
 python scripts/build-android.py     # Android APK, needs ANDROID_HOME and JAVA_HOME
