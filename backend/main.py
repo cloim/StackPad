@@ -85,7 +85,7 @@ class AccessLogFilter(logging.Filter):
         return True
 
 
-def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_token=None, engine_port=None, session_lookup=None):
+def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_token=None, engine_port=None, session_lookup=None, resumed=False):
     engine = Engine(data_dir, desktop_exe)
     system_metrics = SystemMetrics()
     sessions = SessionStore(data_dir)
@@ -107,6 +107,8 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         engine.monitor.start()
         engine.remote_monitor.start()
         def boot():
+            if resumed:
+                return  # The pads kept running without the engine; those stopped by then were stopped on purpose.
             grouped = {sid for group in engine.config.get('groups', []) for sid in group['member_ids']}
             for group in list(engine.config.get('groups', [])):
                 if group['autostart']:
@@ -1023,7 +1025,12 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
         engine.closed.set()
         serve.close()
         # Answer first, then end the process; services started by StackPad keep running unless asked to stop.
-        threading.Timer(0.5, lambda: os._exit(0)).start()
+        def end():
+            # The desktop app restarts an engine that ends with its token left behind.
+            with contextlib.suppress(OSError):
+                (engine.bootstrap_dir / 'control-token').unlink(missing_ok=True)
+            os._exit(0)
+        threading.Timer(0.5, end).start()
         return {'ok': True, 'failed': failed}
 
     @app.get('/api/settings', dependencies=[Depends(authenticated)])
@@ -1166,6 +1173,7 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, default=48731)
     parser.add_argument('--no-tailnet', action='store_true', help='disable automatic Tailscale publishing for an isolated engine')
     parser.add_argument('--desktop-exe')
+    parser.add_argument('--resume', action='store_true', help='replace an engine that ended unexpectedly: leave stopped pads stopped')
     args = parser.parse_args()
     if args.data_dir is None:
         args.data_dir = str(Path.home() / '.config' / 'stackpad')
@@ -1215,7 +1223,7 @@ if __name__ == '__main__':
     control_token = secrets.token_urlsafe(32)
     write_text(bootstrap / 'control-token', control_token)
     config = uvicorn.Config(create_app(args.data_dir, web, args.desktop_exe, bootstrap / 'storage-location.json', control_token,
-                                       None if args.no_tailnet else args.port),
+                                       None if args.no_tailnet else args.port, resumed=args.resume),
                             proxy_headers=True, forwarded_allow_ips='127.0.0.1', log_level='info', server_header=False)
     logging.getLogger('uvicorn.access').addFilter(AccessLogFilter())
     uvicorn.Server(config).run(sockets=[listener])

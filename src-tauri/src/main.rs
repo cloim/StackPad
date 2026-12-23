@@ -14,48 +14,13 @@ const MIN_WIDTH: f64 = WINDOW_WIDTH;
 const MIN_HEIGHT: f64 = WINDOW_HEIGHT;
 mod tray_usage;
 mod cli;
+mod engine_process;
 mod shared;
 mod updates;
 use shared::{ENGINE, config_dir, korean, text};
 use updates::{Flow, Outcome, Phase};
 
 const RELEASES: &str = "https://github.com/cloim/StackPad/releases/latest";
-
-enum Probe { Ready, Other, Free }
-
-fn probe() -> Probe {
-    let token = config_dir().and_then(|dir| fs::read_to_string(dir.join("control-token")).ok());
-    match shared::connect_verified(ENGINE, token.as_deref().unwrap_or("").trim()) {
-        Ok(_) => Probe::Ready,
-        Err(shared::EngineConnectionError::Unverified) => Probe::Other,
-        Err(shared::EngineConnectionError::Unavailable) => Probe::Free,
-    }
-}
-
-fn start_engine() -> Result<(), Box<dyn std::error::Error>> {
-    match probe() {
-        Probe::Ready => return Ok(()),
-        Probe::Other => return Err(text("포트 48731을 다른 프로그램이 사용 중입니다. 그 프로그램을 종료한 뒤 StackPad를 다시 실행해 주세요.",
-                                        "Another program is using port 48731. Close it and start StackPad again.").into()),
-        Probe::Free => {}
-    }
-    let desktop = std::env::current_exe()?;
-    let sibling = desktop.parent().unwrap().join("StackPadEngine.exe");
-    let development = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries/StackPadEngine-x86_64-pc-windows-msvc.exe");
-    let engine = if sibling.exists() { sibling } else { development };
-    if !engine.exists() { return Err(text("관리 엔진 실행 파일을 찾지 못했습니다. StackPad를 다시 설치해 주세요.", "The StackPad engine is missing. Reinstall StackPad.").into()); }
-    let command_line = format!("\"{}\" --desktop-exe \"{}\"", engine.display(), desktop.display());
-    let literal = command_line.replace('\'', "''");
-    let cwd = engine.parent().unwrap().display().to_string().replace('\'', "''");
-    let script = format!("$ErrorActionPreference='Stop'; $s=New-CimInstance -CimClass (Get-CimClass Win32_ProcessStartup) -Property @{{ShowWindow=[uint16]0}} -ClientOnly; $r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{literal}';CurrentDirectory='{cwd}';ProcessStartupInformation=$s}}; if($r.ReturnValue -ne 0){{throw 'WMI launch failed'}}");
-    let output = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).creation_flags(0x08000000).stdin(Stdio::null()).output()?;
-    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into_owned().into()); }
-    for _ in 0..80 {
-        if let Probe::Ready = probe() { return Ok(()); }
-        thread::sleep(Duration::from_millis(250));
-    }
-    Err(text("관리 엔진에 연결하지 못했습니다. ~/.config/stackpad/logs/ 에 실행 기록이 있습니다.", "Could not reach the StackPad engine. See the logs in ~/.config/stackpad/logs/.").into())
-}
 
 // The engine writes a fresh control token into the user's folder; only this user's tray can read it.
 fn shutdown_engine(stop_services: bool) {
@@ -168,6 +133,19 @@ fn show_alert_toast(app: &AppHandle, alert: &Value) {
         _ => pad_name.to_string(),
     };
     let _ = app.notification().builder().title(title).body(message).show();
+}
+
+fn watch_engine(app: AppHandle) {
+    thread::spawn(move || engine_process::watch_installed(|| false, |event| {
+        use tauri_plugin_notification::NotificationExt;
+        let body = match event {
+            engine_process::Event::Restarted => text("관리 엔진이 예기치 않게 종료되어 다시 시작했습니다. 실행 중이던 서비스는 유지됩니다.",
+                                                     "The StackPad engine ended unexpectedly and was started again. Running services were kept."),
+            engine_process::Event::Failed => text("예기치 않게 종료된 관리 엔진을 다시 시작하지 못했습니다. 계속 다시 시도합니다.",
+                                                  "The StackPad engine ended unexpectedly and could not be started again. StackPad keeps trying."),
+        };
+        let _ = app.notification().builder().title("StackPad").body(body).show();
+    }));
 }
 
 fn watch_alerts(app: AppHandle) {
@@ -449,11 +427,12 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![desktop_request])
         .setup(|app| {
-            if let Err(error) = start_engine() {
+            if let Err(error) = engine_process::Target::installed().and_then(|target| target.start(false)) {
                 // Without the engine there is nothing to show, so explain and exit.
                 message_box(&error.to_string(), false);
                 return Err(error);
             }
+            watch_engine(app.handle().clone());
             let hidden = std::env::args().any(|arg| arg == "--hidden");
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(format!("http://{ENGINE}").parse()?))
                 // Let WebView2 deliver HTML drag/drop to pad and padset controls on Windows.

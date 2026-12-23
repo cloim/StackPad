@@ -126,6 +126,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
     assert client.post('/api/engine/shutdown', json={}, headers={'X-StackPad-Control': 'wrong'}).status_code == 403
     assert client.post('/api/engine/shutdown', json={}, headers={'X-StackPad-Control': token}).status_code == 200
     psutil.Process(pid).wait(timeout=10)
+    assert not (Path(folder.name) / 'control-token').exists(), 'A requested end must not look like a crash'
     print('PACKAGE PASS: standalone executable, embedded SPA/assets, signed-in session, Windows native command, full process-tree stop, tray shutdown token'
           + (', desktop command line' if cli_checked else ''), flush=True)
 finally:

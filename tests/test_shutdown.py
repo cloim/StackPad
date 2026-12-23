@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -28,6 +29,28 @@ class ShutdownTests(unittest.TestCase):
             timer.return_value.start.assert_called_once()
             self.assertEqual(self.client.post('/api/engine/shutdown', json={}, headers={'X-StackPad-Control': 'tray-token'}).status_code, 200)
             self.assertEqual(stop_all.call_count, 1)
+
+    def test_a_requested_end_removes_the_token(self):
+        # The desktop app starts an engine again that ended with its token left behind.
+        token = Path(self.folder.name) / 'control-token'
+        token.write_text('tray-token', 'utf-8')
+        with patch('main.threading.Timer') as timer:
+            self.assertEqual(self.client.post('/api/engine/shutdown', json={}, headers={'X-StackPad-Control': 'tray-token'}).status_code, 200)
+            self.assertTrue(token.exists())
+            end = timer.call_args.args[1]
+        with patch('main.os._exit') as leave:
+            end()
+        leave.assert_called_once_with(0)
+        self.assertFalse(token.exists())
+
+    def test_a_resumed_engine_leaves_stopped_pads_stopped(self):
+        for resumed in (False, True):
+            app = create_app(self.folder.name, self.folder.name, resumed=resumed)
+            app.state.engine.config['services'] = [{'id': 'pad', 'name': 'Pad', 'slot': 0, 'autostart': True, 'command': 'x', 'cwd': '.', 'port': None}]
+            started = threading.Event()
+            with patch.object(app.state.engine, 'start', side_effect=lambda *args: started.set()):
+                with TestClient(app):
+                    self.assertEqual(started.wait(1 if resumed else 10), not resumed)
 
     def test_session_or_wrong_token_cannot_shut_down(self):
         sign_in(self.app, self.client)

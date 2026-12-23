@@ -1,6 +1,8 @@
 ; The engine runs apart from the app window, so stop it before files are replaced or removed.
 ; Services started by StackPad are separate processes and keep running.
 !macro NSIS_HOOK_PREINSTALL
+  ; Without its token the engine counts as ended on purpose, so a running app does not start it again.
+  Delete "$PROFILE\.config\stackpad\control-token"
   nsExec::Exec 'taskkill /F /IM StackPadEngine.exe'
 !macroend
 
@@ -12,6 +14,7 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  Delete "$PROFILE\.config\stackpad\control-token"
   nsExec::Exec 'taskkill /F /IM StackPadEngine.exe'
   Delete "$SMSTARTUP\StackPad.lnk"
 !macroend
