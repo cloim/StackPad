@@ -35,6 +35,7 @@ from docker_services import DockerServices, DockerServiceInput, ComposeServiceIn
 from remote import LOCAL_KEYS, RemoteServices, RemoteSpec
 from scenes import SceneManager, SceneInput
 from schedules import ScheduleManager, ScheduleInput
+from service_logs import SPLIT_SECONDS, TAIL_SIZE, ServiceLogs, copy_log, data_start
 
 
 def pad_color(value):
@@ -145,7 +146,6 @@ def with_error_line(message, line):
     return f'{message}\n{line}' if line else message
 
 
-DAILY_LOG = re.compile(r'\d{4}-\d{2}-\d{2}')
 # A start or stop that another request is waiting for: launching, ending and the port check each have their own limit.
 OPERATION_WAIT = 60
 
@@ -188,6 +188,8 @@ class WatchState:
     def __init__(self):
         self.opener = build_opener(ProxyHandler({}))
         self.last_purge = time.time()
+        self.last_split = 0
+        self.split_job = None
         self.last_listeners = 0
         self.last_docker_poll = 0.0
         self.viewed = False
@@ -197,7 +199,7 @@ class WatchState:
         self.probes = {}
 
 
-class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager, ScheduleManager):
+class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager, ScheduleManager, ServiceLogs):
     def __init__(self, data_dir, desktop_exe=None):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -209,6 +211,9 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         # so it runs without the engine lock while this keeps other changes to the same pad out.
         self.local_busy = {}
         self.local_done = threading.Condition()
+        self.log_lock = threading.RLock()
+        self.split_days = {}
+        self.unsplit_logs = set()
         self.events = EventHub()
         self.wake = threading.Event()
         self.stats = {'listener_calls': 0, 'ticks': 0, 'docker_polls': 0}
@@ -321,26 +326,6 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
         directory.mkdir(parents=True, exist_ok=True)
         return directory
 
-    def service_logs_dir(self, service_id):
-        directory = self.service_dir(service_id) / 'logs'
-        directory.mkdir(parents=True, exist_ok=True)
-        return directory
-
-    def current_service_log(self, service_id):
-        today = time.strftime('%Y-%m-%d')
-        return self.service_logs_dir(service_id) / f'{today}.log'
-
-    def latest_service_log(self, service_id):
-        log_dir = self.service_logs_dir(service_id)
-        # Logs moved from earlier versions are named legacy*.log and are always older than a daily log.
-        log_files = sorted(log_dir.glob('*.log'), key=lambda p: (bool(DAILY_LOG.fullmatch(p.stem)), p.name), reverse=True)
-        if log_files:
-            return log_files[0]
-        legacy = self.logs / f'{service_id}.log'
-        if legacy.exists():
-            return legacy
-        return self.current_service_log(service_id)
-
     def migrate_legacy_files(self):
         try:
             nested_engine_dir = self.logs / 'engine'
@@ -423,11 +408,14 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             return
         with self.lock:
             registered = {s['id'] for s in self.config['services']}
+            # A running service still writes to the log named after the day it started.
+            in_use = {(s['id'], Path(self.log_source(s['id'])).name) for s in self.config['services'] if self.log_source(s['id'])}
         for folder in services_dir.iterdir():
             if not folder.is_dir():
                 continue
             for log_file in (folder / 'logs').glob('*.log'):
-                purge(log_file, log_file.stem)
+                if (folder.name, log_file.name) not in in_use:
+                    purge(log_file, log_file.stem[:10])
             if folder.name not in registered:
                 self.remove_empty_service_dir(folder)
 
@@ -450,7 +438,7 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
     def forget_service(self, service_id):
         """Drop everything remembered about a pad that was deleted or left its pad; its logs stay until they expire."""
         with self.lock:
-            for record in (self.pad_desired, self.samples, self.externals, self.history, self.restarts, self._unhealthy_counts, self._external_checks):
+            for record in (self.split_days, self.pad_desired, self.samples, self.externals, self.history, self.restarts, self._unhealthy_counts, self._external_checks):
                 record.pop(service_id, None)
             self._last_unhealthy.discard(service_id)
             self.forget_remote(service_id)
@@ -493,12 +481,7 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             path = self.latest_service_log(service_id)
             if not path.exists():
                 return ''
-            size = path.stat().st_size
-            read_bytes = min(size, 8192)
-            with path.open('rb') as f:
-                if size > read_bytes:
-                    f.seek(size - read_bytes)
-                raw = f.read()
+            raw, _ = self.read_log_end(path, 8192)
             text = raw.decode('utf-8', errors='replace')
             clean = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', text)
             pattern = re.compile(r'\b(error|exception|traceback|fatal|failed|panic|errno)\b', re.IGNORECASE)
@@ -838,6 +821,8 @@ class Engine(GroupManager, RemoteServices, Padsets, DockerServices, SceneManager
             if not Path(service['cwd']).is_dir():
                 raise ValueError('작업 폴더를 확인해 주세요.')
             self.sync_service_log(service_id)
+            with self.log_lock:
+                self.finish_split_logs(service_id)
             log, command_line = self.write_launch_files(service)
             process_id = self.launch_detached(command_line, service['cwd'])
             try:
@@ -1068,6 +1053,10 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
             return {'unchanged': False, 'text': text, 'offset': digest, 'reset': True}
 
         self.sync_service_log(service_id)
+        with self.log_lock:  # A split in between would remove what is about to be read.
+            return self.read_service_log(service_id, file, offset)
+
+    def read_service_log(self, service_id, file, offset):
         path = self.latest_service_log(service_id)
         if not path.exists():
             return {'text': '', 'file': path.name, 'offset': 0, 'reset': True}
@@ -1077,17 +1066,12 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
         except (ValueError, TypeError):
             num_offset = None
 
-        if file != path.name or num_offset is None or num_offset > file_size or num_offset < 0:
-            seek_pos = max(0, file_size - 48_000)
-            with path.open('rb') as source:
-                source.seek(seek_pos)
-                raw = source.read()
-            if seek_pos > 0:
-                idx = 0
-                while idx < len(raw) and (raw[idx] & 0xC0) == 0x80:
-                    idx += 1
-                raw = raw[idx:]
-                seek_pos += idx
+        if file != path.name or num_offset is None or num_offset > file_size or num_offset < data_start(path):
+            raw, end = self.read_log_end(path, TAIL_SIZE)
+            idx = 0
+            while idx < len(raw) and (raw[idx] & 0xC0) == 0x80:
+                idx += 1
+            raw = raw[idx:]
             valid_len = len(raw)
             while valid_len > 0:
                 try:
@@ -1101,7 +1085,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
                         break
             else:
                 text = ''
-            return {'text': text, 'file': path.name, 'offset': seek_pos + valid_len, 'reset': True}
+            return {'text': text, 'file': path.name, 'offset': end - (len(raw) - valid_len), 'reset': True}
         else:
             with path.open('rb') as source:
                 source.seek(num_offset)
@@ -1125,7 +1109,7 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
         return self.logs_offset(service_id)['text']
 
     def sync_service_log(self, service_id):
-        with self.lock:
+        with self.lock, self.log_lock:
             service = self.service(service_id)
             original = (service.get('runtime') or {}).get('log_source')
             if not original:
@@ -1135,10 +1119,11 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
             if not source.exists() or source.resolve() == target.resolve():
                 return
             length = target.stat().st_size if target.exists() else 0
-            mode = 'ab' if length <= source.stat().st_size else 'wb'
-            with source.open('rb') as input_log, target.open(mode) as output_log:
-                if mode == 'ab':
-                    input_log.seek(length)
+            if not length or length > source.stat().st_size:
+                copy_log(source, target)
+                return
+            with source.open('rb') as input_log, target.open('ab') as output_log:
+                input_log.seek(length)
                 shutil.copyfileobj(input_log, output_log, length=64 * 1024)
 
     def pad_folder(self, pad_id):
@@ -1279,6 +1264,9 @@ $r | Select-Object ProcessId,ReturnValue | ConvertTo-Json -Compress
             state.last_purge = time.time()
             self.backup_config()
             self.purge_expired_logs()
+        if time.time() - state.last_split >= SPLIT_SECONDS and (state.split_job is None or state.split_job.done()):
+            state.last_split = time.time()
+            state.split_job = state.probe_pool.submit(self.split_service_logs)
         self.run_due_restarts()
         with self.lock:
             services = [dict(s) for s in self.config['services'] if s.get('kind', 'local') == 'local']

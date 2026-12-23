@@ -13,6 +13,7 @@ import threading
 from pathlib import Path
 
 from atomic_file import write_text
+from service_logs import copy_log
 from windows_tools import POWERSHELL
 
 
@@ -122,7 +123,7 @@ class StorageLocation:
         target = target.absolute()
         engine = self.engine
         widget_lock = self.widget_tokens.lock if self.widget_tokens else contextlib.nullcontext()
-        with engine.lock, self.sessions.lock, widget_lock:
+        with engine.lock, self.sessions.lock, widget_lock, engine.log_lock:
             # A start in progress is writing its log and launch files into the current folder.
             if engine.local_busy:
                 raise ValueError('실행이나 종료를 처리하고 있습니다. 완료 후 다시 시도해 주세요.')
@@ -141,7 +142,7 @@ class StorageLocation:
                     raise ValueError('기존 파일을 보존할 수 있도록 빈 폴더를 선택해 주세요.')
                 with tempfile.TemporaryFile(dir=target):
                     pass
-                shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns('storage-location.json', '*.tmp'))
+                shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns('storage-location.json', '*.tmp'), copy_function=copy_log)
                 moved = copy.deepcopy(engine.config)
                 for service in moved['services']:
                     if service.get('kind', 'local') == 'local' and engine.owned(service):
