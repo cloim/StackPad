@@ -16,8 +16,8 @@ import { Toaster } from './components/Toast.jsx';
 import { Tooltip } from './components/Tooltip.jsx';
 import { DndContext, DragOverlay, KeyboardSensor, PointerSensor, useDraggable, useDroppable, useSensor, useSensors } from '@dnd-kit/core';
 import { SignIn } from './components/SignIn.jsx';
-import { ConnectionModal, ConnectionSettingsCard, RemoteOfflineScreen } from './components/ConnectionSettings.jsx';
-import { getDesktopConnection, isDesktopApp, isDesktopOfflinePage, onOpenConnection, setDesktopAutostart, syncRemoteSession } from './desktop.js';
+import { ConnectionModal, ConnectionSettingsCard, FirstRunSetupScreen, RemoteOfflineScreen } from './components/ConnectionSettings.jsx';
+import { getDesktopConnection, isDesktopApp, isDesktopOfflinePage, isDesktopSetupPage, onOpenConnection, setDesktopAutostart, syncRemoteSession } from './desktop.js';
 import { appVersion, clearNativeSession, connectWidget, disconnectWidget, getAlertStatus, isNative, loadServer, nativeHeaders, onAlertPad, serverOrigin, setAlertStatus } from './native.js';
 import { PairPhone } from './components/PairPhone.jsx';
 import './theme.css';
@@ -1138,7 +1138,9 @@ async function bootstrap() {
   }
 }
 
-if (isDesktopOfflinePage()) {
+if (isDesktopSetupPage()) {
+  createRoot(document.getElementById('root')).render(<FirstRunSetupScreen logo={<Logo />} />);
+} else if (isDesktopOfflinePage()) {
   createRoot(document.getElementById('root')).render(<RemoteOfflineScreen logo={<Logo />} />);
 } else {
   bootstrap().finally(() => createRoot(document.getElementById('root')).render(<App />));

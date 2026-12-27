@@ -487,4 +487,9 @@ export default {
   "원격 PC 연결 중: {0}": "Connected to remote PC: {0}",
   "연결 테스트": "Test connection",
   "새로고침": "Refresh",
+  "이 PC에서 StackPad 엔진을 시작하고 Google 로그인 초기 설정을 진행합니다.": "Starts the StackPad engine on this PC and opens the initial Google sign-in setup.",
+  "이 PC로 시작하기": "Start with this PC",
+  "이 PC의 서비스를 직접 관리할지, Tailscale로 다른 PC의 StackPad에 연결할지 선택해 주세요. 원격 PC에 연결하면 이 PC에서 Google OAuth 설정을 하지 않아도 됩니다.": "Choose whether to manage services on this PC or connect to StackPad on another PC over Tailscale. Connecting to a remote PC does not require Google OAuth setup on this PC.",
+  "나중에 환경 설정에서 언제든 바꿀 수 있어요": "You can change this anytime in Settings",
+  "사용 모드를 선택해 주세요.": "Choose a connection mode.",
 };

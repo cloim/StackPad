@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Globe, LoaderCircle, Monitor, RefreshCw, WifiOff } from 'lucide-react';
+import { CheckCircle2, Globe, LoaderCircle, Monitor, RefreshCw, SlidersHorizontal, WifiOff } from 'lucide-react';
 import {
   getDesktopConnection,
   listTailscalePeers,
@@ -15,7 +15,7 @@ function formatError(err) {
   return typeof err === 'string' ? err : err.message || String(err);
 }
 
-export function ConnectionSettingsCard({ connection, onError, onNotice, defaultSelectedMode }) {
+export function ConnectionSettingsCard({ connection, onError, onNotice, defaultSelectedMode, firstRun = false }) {
   const activeMode = connection?.mode || 'local';
   const [selected, setSelected] = useState(defaultSelectedMode || activeMode);
   const [url, setUrl] = useState(connection?.remote_url || '');
@@ -119,11 +119,13 @@ export function ConnectionSettingsCard({ connection, onError, onNotice, defaultS
       {selected === 'local' ? (
         <div className="flex flex-col gap-2.5">
           <p className="optional">
-            {activeMode === 'local'
-              ? t('현재 이 PC 모드로 사용 중입니다. 이 PC에서 StackPad 엔진과 서비스를 실행합니다.')
-              : t('이 PC의 StackPad 엔진을 시작하고 이 PC 화면으로 전환합니다.')}
+            {firstRun
+              ? t('이 PC에서 StackPad 엔진을 시작하고 Google 로그인 초기 설정을 진행합니다.')
+              : activeMode === 'local'
+                ? t('현재 이 PC 모드로 사용 중입니다. 이 PC에서 StackPad 엔진과 서비스를 실행합니다.')
+                : t('이 PC의 StackPad 엔진을 시작하고 이 PC 화면으로 전환합니다.')}
           </p>
-          {activeMode !== 'local' && (
+          {(firstRun || activeMode !== 'local') && (
             <div className="flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
@@ -132,7 +134,7 @@ export function ConnectionSettingsCard({ connection, onError, onNotice, defaultS
                 onClick={() => applyMode('local')}
               >
                 {busy && <LoaderCircle className="spin" size={14} />}
-                {t('이 PC 모드로 전환')}
+                {firstRun ? t('이 PC로 시작하기') : t('이 PC 모드로 전환')}
               </button>
             </div>
           )}
@@ -228,11 +230,11 @@ export function ConnectionSettingsCard({ connection, onError, onNotice, defaultS
             <button
               type="button"
               className="primary min-h-8 px-3 py-1.5 text-[12px]"
-              disabled={busy || testing || !url.trim() || (activeMode === 'remote' && !urlChanged && !connection?.offline_error)}
+              disabled={busy || testing || !url.trim() || (!firstRun && activeMode === 'remote' && !urlChanged && !connection?.offline_error)}
               onClick={() => applyMode('remote', url)}
             >
               {busy && <LoaderCircle className="spin" size={14} />}
-              {activeMode === 'remote' && !urlChanged ? t('다시 연결') : t('적용 및 연결')}
+              {firstRun ? t('원격 PC에 연결') : activeMode === 'remote' && !urlChanged ? t('다시 연결') : t('적용 및 연결')}
             </button>
           </div>
         </div>
@@ -259,6 +261,37 @@ export function ConnectionModal({ isOpen, onClose, connection, onError, onNotice
         />
       )}
     </Modal>
+  );
+}
+
+export function FirstRunSetupScreen({ logo }) {
+  const [connection, setConnection] = useState(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    getDesktopConnection().then(info => setConnection(info || { mode: 'local', remote_url: '' }));
+  }, []);
+
+  return (
+    <AuthCard
+      logo={logo}
+      wide
+      icon={<SlidersHorizontal size={26} />}
+      title={t('StackPad 시작하기')}
+      description={t('이 PC의 서비스를 직접 관리할지, Tailscale로 다른 PC의 StackPad에 연결할지 선택해 주세요. 원격 PC에 연결하면 이 PC에서 Google OAuth 설정을 하지 않아도 됩니다.')}
+      error={error}
+      foot={t('나중에 환경 설정에서 언제든 바꿀 수 있어요')}
+      caption={t('당신의 서버, 손끝에서.')}
+    >
+      {connection && (
+        <ConnectionSettingsCard
+          connection={connection}
+          defaultSelectedMode="remote"
+          firstRun
+          onError={setError}
+        />
+      )}
+    </AuthCard>
   );
 }
 

@@ -67,19 +67,25 @@ struct DesktopConnection {
     config: Mutex<ConnectionConfig>,
     remote_session: Mutex<String>,
     offline_error: Mutex<Option<String>>,
+    needs_setup: AtomicBool,
     engine_stop: Mutex<Option<Arc<AtomicBool>>>,
     generation: AtomicU64,
 }
 
 impl DesktopConnection {
-    fn new(config: ConnectionConfig, offline_error: Option<String>) -> Self {
+    fn new(config: ConnectionConfig, offline_error: Option<String>, needs_setup: bool) -> Self {
         Self {
             config: Mutex::new(config),
             remote_session: Mutex::new(String::new()),
             offline_error: Mutex::new(offline_error),
+            needs_setup: AtomicBool::new(needs_setup),
             engine_stop: Mutex::new(None),
             generation: AtomicU64::new(1),
         }
+    }
+
+    fn is_setup(&self) -> bool {
+        self.needs_setup.load(Ordering::SeqCst)
     }
 
     fn snapshot(&self) -> ConnectionConfig {
@@ -223,6 +229,7 @@ async fn desktop_get_connection(app: AppHandle, window: WebviewWindow) -> Result
         "remote_url": config.remote_url.unwrap_or_default(),
         "remote_host": remote_host,
         "offline_error": offline_error,
+        "needs_setup": state.is_setup(),
         "autostart": connection::is_autostart_enabled(),
     }))
 }
@@ -341,6 +348,7 @@ fn window_title(config: &ConnectionConfig) -> String {
 fn build_tray_menu(
     app: &AppHandle,
     config: &ConnectionConfig,
+    needs_setup: bool,
     phase: &Phase,
     external_url: Option<&str>,
 ) -> tauri::Result<(Menu<tauri::Wry>, MenuItem<tauri::Wry>, Option<MenuItem<tauri::Wry>>)> {
@@ -349,7 +357,18 @@ fn build_tray_menu(
     let links_sep = PredefinedMenuItem::separator(app)?;
     let exits_sep = PredefinedMenuItem::separator(app)?;
 
-    if let Some(remote_url) = config.active_remote_url() {
+    if needs_setup {
+        let open_setup = MenuItem::with_id(
+            app,
+            "connection",
+            text("시작 설정 열기", "Open startup setup"),
+            true,
+            None::<&str>,
+        )?;
+        let close = MenuItem::with_id(app, "close", text("앱 닫기", "Close app"), true, None::<&str>)?;
+        let menu = Menu::with_items(app, &[&update, &links_sep, &open_setup, &exits_sep, &close])?;
+        Ok((menu, update, None))
+    } else if let Some(remote_url) = config.active_remote_url() {
         let host = connection::short_host(remote_url);
         let open_remote = MenuItem::with_id(
             app,
@@ -421,7 +440,7 @@ fn build_tray_menu(
     }
 }
 
-fn rebuild_tray(app: &AppHandle, config: &ConnectionConfig) {
+fn rebuild_tray(app: &AppHandle, config: &ConnectionConfig, needs_setup: bool) {
     let Some(state) = app.try_state::<Updates>() else { return; };
     let phase = state
         .flow
@@ -429,7 +448,7 @@ fn rebuild_tray(app: &AppHandle, config: &ConnectionConfig) {
         .map(|g| g.phase.clone())
         .unwrap_or(Phase::Idle);
     let external = state.external.lock().ok().and_then(|g| g.clone());
-    if let Ok((menu, update_item, tailnet_item)) = build_tray_menu(app, config, &phase, external.as_deref()) {
+    if let Ok((menu, update_item, tailnet_item)) = build_tray_menu(app, config, needs_setup, &phase, external.as_deref()) {
         if let Ok(mut guard) = state.item.lock() {
             *guard = update_item;
         }
@@ -446,6 +465,7 @@ fn switch_connection_mode(app: &AppHandle, target_mode: Mode, remote_url: Option
     let dir = config_dir().ok_or_else(|| text("설정 폴더를 찾지 못했습니다.", "Could not find the config folder."))?;
     let conn_state = app.state::<DesktopConnection>();
     let previous = conn_state.snapshot();
+    let was_setup = conn_state.is_setup();
 
     let (next_config, target_url) = match target_mode {
         Mode::Remote => {
@@ -459,7 +479,7 @@ fn switch_connection_mode(app: &AppHandle, target_mode: Mode, remote_url: Option
             };
             config.save(&dir)?;
             conn_state.stop_engine_watcher();
-            if previous.mode == Mode::Local {
+            if !was_setup && previous.mode == Mode::Local {
                 // Stop only the local engine process while keeping any running local services alive.
                 thread::spawn(|| shutdown_engine(false));
             }
@@ -492,9 +512,10 @@ fn switch_connection_mode(app: &AppHandle, target_mode: Mode, remote_url: Option
     if let Ok(mut guard) = conn_state.offline_error.lock() {
         *guard = None;
     }
+    conn_state.needs_setup.store(false, Ordering::SeqCst);
     conn_state.bump();
 
-    rebuild_tray(app, &next_config);
+    rebuild_tray(app, &next_config, false);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_title(&window_title(&next_config));
         window.navigate(target_url).map_err(|err| err.to_string())?;
@@ -510,8 +531,8 @@ fn switch_connection_mode(app: &AppHandle, target_mode: Mode, remote_url: Option
 
 // The Tailscale address can be connected or changed in settings at any time, so the menu item follows the engine.
 fn refresh_tailnet(app: &AppHandle) {
-    let conn = app.state::<DesktopConnection>().snapshot();
-    if conn.mode != Mode::Local {
+    let conn_state = app.state::<DesktopConnection>();
+    if conn_state.is_setup() || conn_state.snapshot().mode != Mode::Local {
         return;
     }
     let url = desktop_get("/api/desktop/info").and_then(|info| info["external_url"].as_str().map(str::to_string));
@@ -535,27 +556,31 @@ fn watch_usage(app: AppHandle) {
     thread::spawn(move || loop {
         let conn = app.state::<DesktopConnection>();
         let generation = conn.current_generation();
-        let config = conn.snapshot();
-        let data = match config.active_remote_url() {
-            None => {
-                let fetched = desktop_get("/api/desktop/usage")
-                    .unwrap_or_else(|| json!({ "error": true, "providers": [] }));
-                refresh_tailnet(&app);
-                fetched
-            }
-            Some(remote_url) => {
-                let host = connection::short_host(remote_url);
-                let session = conn.session();
-                match connection::fetch_remote_usage(remote_url, &session) {
-                    Ok(mut value) => {
-                        value["remote_host"] = json!(host);
-                        value
-                    }
-                    Err(connection::RemoteFetchError::Unauthorized) => {
-                        json!({ "auth_required": true, "remote_host": host, "providers": [] })
-                    }
-                    Err(connection::RemoteFetchError::Failed) => {
-                        json!({ "error": true, "remote_host": host, "providers": [] })
+        let data = if conn.is_setup() {
+            json!({ "setup_required": true, "providers": [] })
+        } else {
+            let config = conn.snapshot();
+            match config.active_remote_url() {
+                None => {
+                    let fetched = desktop_get("/api/desktop/usage")
+                        .unwrap_or_else(|| json!({ "error": true, "providers": [] }));
+                    refresh_tailnet(&app);
+                    fetched
+                }
+                Some(remote_url) => {
+                    let host = connection::short_host(remote_url);
+                    let session = conn.session();
+                    match connection::fetch_remote_usage(remote_url, &session) {
+                        Ok(mut value) => {
+                            value["remote_host"] = json!(host);
+                            value
+                        }
+                        Err(connection::RemoteFetchError::Unauthorized) => {
+                            json!({ "auth_required": true, "remote_host": host, "providers": [] })
+                        }
+                        Err(connection::RemoteFetchError::Failed) => {
+                            json!({ "error": true, "remote_host": host, "providers": [] })
+                        }
                     }
                 }
             }
@@ -626,6 +651,16 @@ fn watch_alerts(app: AppHandle) {
         loop {
             let conn = app.state::<DesktopConnection>();
             let generation = conn.current_generation();
+            if conn.is_setup() {
+                for _ in 0..3 {
+                    thread::sleep(Duration::from_secs(1));
+                    if conn.current_generation() != generation {
+                        break;
+                    }
+                }
+                backoff = 1;
+                continue;
+            }
             let config = conn.snapshot();
             let res: Result<(), Box<dyn std::error::Error>> = if let Some(remote_url) = config.active_remote_url() {
                 let session = conn.session();
@@ -1051,27 +1086,31 @@ fn main() {
             desktop_set_autostart,
         ])
         .setup(|app| {
-            let conn_config = config_dir()
-                .map(|dir| ConnectionConfig::load(&dir))
-                .unwrap_or_default();
+            let (conn_config, needs_setup) = config_dir()
+                .map(|dir| ConnectionConfig::load_with_setup(&dir))
+                .unwrap_or((ConnectionConfig::default(), false));
 
-            let (initial_url, offline_error) = match conn_config.active_remote_url() {
-                None => {
-                    if let Err(error) = engine_process::Target::installed().and_then(|target| target.start(false)) {
-                        // Without the engine there is nothing to show, so explain and exit.
-                        message_box(&error.to_string(), false);
-                        return Err(error);
+            let (initial_url, offline_error) = if needs_setup {
+                (WebviewUrl::App("index.html?desktop_setup=1".into()), None)
+            } else {
+                match conn_config.active_remote_url() {
+                    None => {
+                        if let Err(error) = engine_process::Target::installed().and_then(|target| target.start(false)) {
+                            // Without the engine there is nothing to show, so explain and exit.
+                            message_box(&error.to_string(), false);
+                            return Err(error);
+                        }
+                        (WebviewUrl::External(format!("http://{ENGINE}").parse()?), None)
                     }
-                    (WebviewUrl::External(format!("http://{ENGINE}").parse()?), None)
+                    Some(remote_url) => match connection::probe_remote(remote_url, Duration::from_secs(4)) {
+                        Ok(health) => (WebviewUrl::External(format!("{}/", health.url).parse()?), None),
+                        Err(reason) => (WebviewUrl::App("index.html?desktop_offline=1".into()), Some(reason)),
+                    },
                 }
-                Some(remote_url) => match connection::probe_remote(remote_url, Duration::from_secs(4)) {
-                    Ok(health) => (WebviewUrl::External(format!("{}/", health.url).parse()?), None),
-                    Err(reason) => (WebviewUrl::App("index.html?desktop_offline=1".into()), Some(reason)),
-                },
             };
 
-            app.manage(DesktopConnection::new(conn_config.clone(), offline_error));
-            if conn_config.mode == Mode::Local {
+            app.manage(DesktopConnection::new(conn_config.clone(), offline_error, needs_setup));
+            if !needs_setup && conn_config.mode == Mode::Local {
                 start_engine_watcher(app.handle().clone());
             }
 
@@ -1117,7 +1156,7 @@ fn main() {
 
             // Debug builds carry no signed installer to update from.
             let phase = if cfg!(debug_assertions) { Phase::Unsupported } else { Phase::Idle };
-            let (menu, update, tailnet) = build_tray_menu(app.handle(), &conn_config, &phase, None)?;
+            let (menu, update, tailnet) = build_tray_menu(app.handle(), &conn_config, needs_setup, &phase, None)?;
             app.manage(Updates {
                 item: Mutex::new(update),
                 tailnet: Mutex::new(tailnet),

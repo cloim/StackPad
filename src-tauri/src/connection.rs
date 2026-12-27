@@ -32,6 +32,18 @@ pub struct ConnectionConfig {
 }
 
 impl ConnectionConfig {
+    /// Returns `(config, needs_first_run_choice)`.
+    /// Existing installations with `config.json` or `storage-location.json` stay in local mode automatically;
+    /// brand-new installations prompt the user to choose local PC vs remote Tailscale PC before starting the local engine.
+    pub fn load_with_setup(dir: &Path) -> (Self, bool) {
+        let path = dir.join(CONFIG_FILE);
+        if !path.is_file() {
+            let has_existing_local = dir.join("config.json").is_file() || dir.join("storage-location.json").is_file();
+            return (Self::default(), !has_existing_local);
+        }
+        (Self::load(dir), false)
+    }
+
     pub fn load(dir: &Path) -> Self {
         let path = dir.join(CONFIG_FILE);
         let Ok(raw) = fs::read_to_string(path) else {
@@ -581,6 +593,32 @@ mod tests {
         let fallback = ConnectionConfig::load(&temp);
         assert_eq!(fallback.mode, Mode::Local);
         assert_eq!(fallback.remote_url, None);
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn detects_fresh_install_vs_existing_local_config() {
+        let temp = std::env::temp_dir().join(format!("stackpad-setup-detect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        // Brand-new directory -> needs first-run mode choice
+        let (cfg, needs_setup) = ConnectionConfig::load_with_setup(&temp);
+        assert_eq!(cfg, ConnectionConfig::default());
+        assert!(needs_setup);
+        // Existing local config.json without desktop-connection.json -> auto local, no setup prompt
+        fs::create_dir_all(&temp).unwrap();
+        fs::write(temp.join("config.json"), "{}").unwrap();
+        let (cfg, needs_setup) = ConnectionConfig::load_with_setup(&temp);
+        assert_eq!(cfg.mode, Mode::Local);
+        assert!(!needs_setup);
+        // Saved desktop-connection.json -> uses saved mode, no setup prompt
+        let remote = ConnectionConfig {
+            mode: Mode::Remote,
+            remote_url: Some("https://hl-desktop.tailafc36b.ts.net:48731".into()),
+        };
+        remote.save(&temp).unwrap();
+        let (cfg, needs_setup) = ConnectionConfig::load_with_setup(&temp);
+        assert_eq!(cfg, remote);
+        assert!(!needs_setup);
         let _ = fs::remove_dir_all(&temp);
     }
 }

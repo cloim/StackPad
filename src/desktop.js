@@ -13,6 +13,11 @@ export function isDesktopOfflinePage() {
   return new URLSearchParams(window.location.search).get('desktop_offline') === '1';
 }
 
+export function isDesktopSetupPage() {
+  if (!isDesktopApp()) return false;
+  return new URLSearchParams(window.location.search).get('desktop_setup') === '1';
+}
+
 export async function getDesktopConnection() {
   if (!isDesktopApp()) return null;
   try {
