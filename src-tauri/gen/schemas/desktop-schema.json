@@ -177,16 +177,100 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the desktop_get_connection command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-get-connection",
+          "markdownDescription": "Enables the desktop_get_connection command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the desktop_open_remote_login command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-open-remote-login",
+          "markdownDescription": "Enables the desktop_open_remote_login command without any pre-configured scope."
+        },
+        {
           "description": "Enables the desktop_request command without any pre-configured scope.",
           "type": "string",
           "const": "allow-desktop-request",
           "markdownDescription": "Enables the desktop_request command without any pre-configured scope."
         },
         {
+          "description": "Enables the desktop_set_autostart command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-set-autostart",
+          "markdownDescription": "Enables the desktop_set_autostart command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the desktop_set_connection command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-set-connection",
+          "markdownDescription": "Enables the desktop_set_connection command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the desktop_set_remote_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-set-remote-session",
+          "markdownDescription": "Enables the desktop_set_remote_session command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the desktop_tailscale_peers command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-tailscale-peers",
+          "markdownDescription": "Enables the desktop_tailscale_peers command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the desktop_test_remote command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-test-remote",
+          "markdownDescription": "Enables the desktop_test_remote command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_get_connection command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-get-connection",
+          "markdownDescription": "Denies the desktop_get_connection command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_open_remote_login command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-open-remote-login",
+          "markdownDescription": "Denies the desktop_open_remote_login command without any pre-configured scope."
+        },
+        {
           "description": "Denies the desktop_request command without any pre-configured scope.",
           "type": "string",
           "const": "deny-desktop-request",
           "markdownDescription": "Denies the desktop_request command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_set_autostart command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-set-autostart",
+          "markdownDescription": "Denies the desktop_set_autostart command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_set_connection command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-set-connection",
+          "markdownDescription": "Denies the desktop_set_connection command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_set_remote_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-set-remote-session",
+          "markdownDescription": "Denies the desktop_set_remote_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_tailscale_peers command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-tailscale-peers",
+          "markdownDescription": "Denies the desktop_tailscale_peers command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_test_remote command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-test-remote",
+          "markdownDescription": "Denies the desktop_test_remote command without any pre-configured scope."
         },
         {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",

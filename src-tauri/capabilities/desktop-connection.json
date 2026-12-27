@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-connection",
+  "description": "Allow StackPad main window to view and switch between local PC and Tailscale remote PC modes",
+  "windows": ["main"],
+  "local": true,
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:48731",
+      "https://*.ts.net",
+      "https://*.ts.net:*"
+    ]
+  },
+  "permissions": [
+    "allow-desktop-get-connection",
+    "allow-desktop-set-connection",
+    "allow-desktop-test-remote",
+    "allow-desktop-tailscale-peers",
+    "allow-desktop-open-remote-login",
+    "allow-desktop-set-remote-session",
+    "allow-desktop-set-autostart"
+  ]
+}

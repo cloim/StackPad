@@ -95,7 +95,7 @@ pub fn dismiss(app: &AppHandle) {
 
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
     app.manage(Popup { data: Mutex::new(Value::Null), icon: Mutex::new(None), suppressed: AtomicBool::new(false) });
-    let window = WebviewWindowBuilder::new(app, "tray-usage", WebviewUrl::External(format!("http://{}/tray-usage.html", super::ENGINE).parse().unwrap()))
+    let window = WebviewWindowBuilder::new(app, "tray-usage", WebviewUrl::App("tray-usage.html".into()))
         .title(super::text("StackPad 사용량", "StackPad Usage")).inner_size(360.0, 250.0).decorations(false).resizable(false)
         .always_on_top(true).skip_taskbar(true).visible(false).focused(false).focusable(false)
         .initialization_script("window.__STACKPAD_USAGE__=null;")

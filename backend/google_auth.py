@@ -124,8 +124,10 @@ class GoogleAuth:
             self._prune(now)
             if len(self.flows) >= 100:
                 raise RuntimeError('로그인 요청이 많습니다. 잠시 후 다시 시도해 주세요.')
-            if ticket is not None and ticket not in self.tickets:
-                raise ValueError('PC 앱에서 로그인을 다시 시작해 주세요.')
+            if ticket is not None:
+                entry = self.tickets.get(ticket)
+                if not entry or entry.get('local', True) != bool(local):
+                    raise ValueError('PC 앱에서 로그인을 다시 시작해 주세요.')
             self.flows[state] = {'verifier': verifier, 'nonce': nonce, 'redirect_uri': redirect_uri, 'local': local,
                                  'ticket': ticket, 'created': now}
         query = urlencode({'client_id': self.settings['client_id'], 'redirect_uri': redirect_uri, 'response_type': 'code',
@@ -160,13 +162,14 @@ class GoogleAuth:
         return normalize_email(claims['email'])
 
     # The desktop window cannot show Google sign-in, so the default browser signs in and the window claims the result.
-    def create_ticket(self):
+    def create_ticket(self, local=True):
         ticket, secret = secrets.token_urlsafe(16), secrets.token_urlsafe(32)
         with self.lock:
             self._prune(time.time())
             if len(self.tickets) >= 20:
                 raise RuntimeError('로그인 요청이 많습니다. 잠시 후 다시 시도해 주세요.')
-            self.tickets[ticket] = {'secret': hashlib.sha256(secret.encode()).hexdigest(), 'email': None, 'created': time.time()}
+            self.tickets[ticket] = {'secret': hashlib.sha256(secret.encode()).hexdigest(), 'email': None,
+                                    'local': bool(local), 'created': time.time()}
         return ticket, secret
 
     def complete_ticket(self, ticket, email):
@@ -174,12 +177,13 @@ class GoogleAuth:
             if ticket in self.tickets:
                 self.tickets[ticket]['email'] = email
 
-    def claim_ticket(self, ticket, secret):
+    def claim_ticket(self, ticket, secret, local=None):
         """Returns the signed-in email once, None while pending; raises when the ticket is unknown."""
         with self.lock:
             self._prune(time.time())
             entry = self.tickets.get(ticket)
-            if not entry or not secrets.compare_digest(entry['secret'], hashlib.sha256(secret.encode()).hexdigest()):
+            if (not entry or (local is not None and entry.get('local', True) != bool(local))
+                    or not secrets.compare_digest(entry['secret'], hashlib.sha256(secret.encode()).hexdigest())):
                 raise ValueError('PC 앱에서 로그인을 다시 시작해 주세요.')
             if not entry['email']:
                 return None

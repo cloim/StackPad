@@ -16,13 +16,15 @@ import { Toaster } from './components/Toast.jsx';
 import { Tooltip } from './components/Tooltip.jsx';
 import { DndContext, DragOverlay, KeyboardSensor, PointerSensor, useDraggable, useDroppable, useSensor, useSensors } from '@dnd-kit/core';
 import { SignIn } from './components/SignIn.jsx';
+import { ConnectionModal, ConnectionSettingsCard, RemoteOfflineScreen } from './components/ConnectionSettings.jsx';
+import { getDesktopConnection, isDesktopApp, isDesktopOfflinePage, onOpenConnection, setDesktopAutostart, syncRemoteSession } from './desktop.js';
 import { appVersion, clearNativeSession, connectWidget, disconnectWidget, getAlertStatus, isNative, loadServer, nativeHeaders, onAlertPad, serverOrigin, setAlertStatus } from './native.js';
 import { PairPhone } from './components/PairPhone.jsx';
 import './theme.css';
 import './components/Modal/modal.css';
 import { LOCALES, locale, setLocale, t } from './i18n.js';
 import { connectEvents } from './events.js';
-import { clearSession, sessionHeaders, setSession, takeSessionCode } from './session.js';
+import { clearSession, getSession, sessionHeaders, setSession, takeSessionCode } from './session.js';
 
 document.documentElement.classList.toggle('native-app', isNative);
 
@@ -51,7 +53,8 @@ async function api(path, options = {}) {
   let response;
   try {
     const desktop = window.__TAURI_INTERNALS__;
-    if (desktop?.invoke && desktopRoutes.has(path)) {
+    const localDesktop = desktop?.invoke && window.location.hostname === '127.0.0.1' && window.location.port === '48731';
+    if (localDesktop && desktopRoutes.has(path)) {
       const { status, body } = await desktop.invoke('desktop_request', {
         method: options.method || 'GET', path: `/api${path}`, body: options.body || '',
         session: Object.values(sessionHeaders())[0] || '', lang: locale,
@@ -802,7 +805,7 @@ function FolderOnboarding({ onDone, onError }) {
   </Modal>;
 }
 
-function Settings({ auth, settings, padsets, services, groups, scenes = [], schedules = [], initialCategory = 'general', refresh, onError, onNotice, onLogout, onDirtyChange }) {
+function Settings({ auth, settings, desktopConn, onDesktopConnChange, padsets, services, groups, scenes = [], schedules = [], initialCategory = 'general', refresh, onError, onNotice, onLogout, onDirtyChange }) {
   const [category, setCategory] = useState(initialCategory);
   const [busy, setBusy] = useState(false);
   const [roots, setRoots] = useState(null);
@@ -843,10 +846,19 @@ function Settings({ auth, settings, padsets, services, groups, scenes = [], sche
     try { await api('/recommendations/hidden', { method: 'DELETE' }); await refresh(); onNotice(t('숨긴 추천을 모두 다시 표시합니다.')); }
     catch (e) { onError(e.message); } finally { setBusy(false); }
   }
+  const remoteDesktop = desktopConn?.mode === 'remote';
   async function change(enabled) {
     setBusy(true);
-    try { await api('/settings/autostart', { method: 'PUT', body: JSON.stringify({ enabled }) }); await refresh(); onNotice(enabled ? t('Windows 로그인 시 StackPad가 자동으로 실행됩니다.') : t('자동 실행 설정을 해제했습니다.')); }
-    catch (e) { onError(e.message); } finally { setBusy(false); }
+    try {
+      if (remoteDesktop) {
+        const next = await setDesktopAutostart(enabled);
+        onDesktopConnChange?.(current => current ? { ...current, autostart: next } : current);
+      } else {
+        await api('/settings/autostart', { method: 'PUT', body: JSON.stringify({ enabled }) });
+        await refresh();
+      }
+      onNotice(enabled ? t('Windows 로그인 시 StackPad가 자동으로 실행됩니다.') : t('자동 실행 설정을 해제했습니다.'));
+    } catch (e) { onError(e.message || String(e)); } finally { setBusy(false); }
   }
   async function changeUsage(name, enabled) {
     setBusy(true);
@@ -875,7 +887,8 @@ function Settings({ auth, settings, padsets, services, groups, scenes = [], sche
   return <>
     <Tabs label={t('환경 설정 카테고리')} tabs={[{ id: 'general', name: t('일반') }, { id: 'recommend', name: t('등록 추천') }, { id: 'padsets', name: t('패드셋') }, { id: 'account', name: t('계정') }]} value={category} onChange={setCategory} prefix="settings" />
     <div className="flex flex-col gap-2.5 pt-3" role="tabpanel" id="settings-panel" aria-labelledby={`settings-tab-${category}`}>
-    {category === 'general' && <><section className="settings-card"><div className="settings-icon"><Power size={22} /></div><div><h2>{t('Windows 로그인 시 자동 실행')}</h2></div><button className={`switch ${settings?.autostart ? 'on' : ''}`} role="switch" aria-checked={!!settings?.autostart} aria-label={t('Windows 로그인 시 자동 실행')} disabled={busy || !settings} onClick={() => change(!settings.autostart)}><span /></button></section>
+    {category === 'general' && <>{desktopConn && <ConnectionSettingsCard connection={desktopConn} onError={onError} onNotice={onNotice} />}
+    <section className="settings-card"><div className="settings-icon"><Power size={22} /></div><div><h2>{t('Windows 로그인 시 자동 실행')}</h2>{remoteDesktop && <p className="optional">{t('이 PC에서 Windows 로그인 시 StackPad를 자동 실행합니다.')}</p>}</div><button className={`switch ${(remoteDesktop ? desktopConn?.autostart : settings?.autostart) ? 'on' : ''}`} role="switch" aria-checked={!!(remoteDesktop ? desktopConn?.autostart : settings?.autostart)} aria-label={t('Windows 로그인 시 자동 실행')} disabled={busy || (!remoteDesktop && !settings)} onClick={() => change(!(remoteDesktop ? desktopConn?.autostart : settings?.autostart))}><span /></button></section>
     <section className="settings-card"><div className="settings-icon"><Languages size={22} /></div><div><h2>{t('언어')}</h2></div><div className="ml-auto w-[130px] shrink-0"><SelectControl aria-label={t('언어')} value={locale} onChange={e => setLocale(e.target.value)}>
       {LOCALES.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
     </SelectControl></div></section>
@@ -936,9 +949,28 @@ function App() {
   const [discardSettings, setDiscardSettings] = useState(false);
   const settingsDirty = useRef(false);
   const [alertPad, setAlertPad] = useState(null);
+  const [desktopConn, setDesktopConn] = useState(null);
+  const [connectionModal, setConnectionModal] = useState(false);
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    getDesktopConnection().then(setDesktopConn);
+  }, []);
   useEffect(() => onAlertPad(id => { setAlertPad(id); if (!settingsDirty.current) setPanel(null); }), []);
   const [panel, setPanel] = useState(window.location.pathname === '/settings' ? 'settings' : null);
   const [settingsCategory, setSettingsCategory] = useState('general');
+  useEffect(() => onOpenConnection(() => {
+    if (auth?.authenticated) {
+      setSettingsCategory('general');
+      setPanel('settings');
+    } else {
+      setConnectionModal(true);
+    }
+  }), [auth?.authenticated]);
+  useEffect(() => {
+    if (desktopConn?.mode === 'remote' && auth?.authenticated) {
+      syncRemoteSession(getSession());
+    }
+  }, [desktopConn?.mode, auth?.authenticated]);
   const inFlight = useRef(false);
   const authInFlight = useRef(false);
   const checkAuth = useCallback(async () => {
@@ -1060,13 +1092,14 @@ function App() {
   const onError = (message, action) => toast('error', message, action);
   const onNotice = message => toast('success', message);
   const closePanel = () => { if (panel === 'settings' && settingsDirty.current) setDiscardSettings(true); else setPanel(null); };
-  async function logout() { try { await disconnectWidget(api); await api('/logout', { method: 'POST' }); clearSession(); await clearNativeSession(); setServices([]); setSettings(null); setLoading(true); checkAuth(); } catch (e) { onError(e.message); } }
-  if (!auth) return <div className="flex h-dvh flex-col items-center justify-center gap-5 bg-canvas text-[13px] text-[#515d47]"><Logo /><p>{authError || t('관리 엔진과 연결하고 있어요.')}</p>{authError && <button className="secondary" onClick={checkAuth}><RefreshCw size={16} />{t('다시 연결')}</button>}</div>;
-  if (!auth.authenticated) return isNative ? <PairPhone api={api} logo={<Logo />} onPaired={checkAuth} /> : <SignIn auth={auth} api={api} logo={<Logo />} onLogin={checkAuth} />;
+  async function logout() { try { await disconnectWidget(api); await api('/logout', { method: 'POST' }); clearSession(); await syncRemoteSession(''); await clearNativeSession(); setServices([]); setSettings(null); setLoading(true); checkAuth(); } catch (e) { onError(e.message); } }
+  if (!auth) return <div className="flex h-dvh flex-col items-center justify-center gap-5 bg-canvas text-[13px] text-[#515d47]"><Logo /><p>{authError || t('관리 엔진과 연결하고 있어요.')}</p>{authError && <div className="flex flex-wrap items-center justify-center gap-2"><button className="secondary" onClick={checkAuth}><RefreshCw size={16} />{t('다시 연결')}</button>{desktopConn && <button className="secondary" onClick={() => setConnectionModal(true)}><Globe size={16} />{t('연결 설정')}</button>}</div>}<ConnectionModal isOpen={connectionModal} onClose={() => setConnectionModal(false)} connection={desktopConn} onError={onError} onNotice={onNotice} /></div>;
+  if (!auth.authenticated) return isNative ? <PairPhone api={api} logo={<Logo />} onPaired={checkAuth} /> : <><SignIn auth={auth} api={api} logo={<Logo />} desktopConn={desktopConn} onOpenConnection={() => setConnectionModal(true)} onLogin={checkAuth} /><ConnectionModal isOpen={connectionModal} onClose={() => setConnectionModal(false)} connection={desktopConn} onError={onError} onNotice={onNotice} /></>;
   const offline = !connected && !loading;
   return <div data-app-shell className="flex h-dvh flex-col overflow-hidden bg-[linear-gradient(115deg,#f2f1e9,#eae9df)] p-4 shadow-[inset_0_1px_0_#fffff5,inset_0_-1px_0_#b8b9ae] max-tablet:p-2.5 short:p-2">
     <header className={`flex h-[54px] shrink-0 items-center gap-4 px-2 max-tablet:gap-2.5 max-tablet:px-[3px] max-[360px]:gap-x-1 ${offline ? 'max-tablet:h-auto max-tablet:flex-wrap max-tablet:gap-y-1' : 'max-tablet:h-[52px]'}`} aria-label={t('공통 도구')}>
       <h1 data-toolbar-brand className="m-0 flex items-center gap-[9px] font-sans text-[25px] font-bold tracking-[-1px] whitespace-nowrap text-[#555c51] max-tablet:gap-[7px] max-tablet:text-[22px] max-tablet:font-black max-tablet:[font-family:'Arial_Black','sans-serif-black',sans-serif] max-tablet:[font-synthesis:weight] max-tablet:[-webkit-text-stroke:.25px_currentColor] [.native-app_&]:font-black [.native-app_&]:[font-family:'Arial_Black','sans-serif-black',sans-serif] [.native-app_&]:[font-synthesis:weight] [.native-app_&]:[-webkit-text-stroke:.25px_currentColor]">StackPad</h1>
+      {desktopConn?.mode === 'remote' && desktopConn?.remote_host && <Tooltip content={desktopConn.remote_url}><button type="button" className="secondary min-h-7 max-w-[160px] shrink-0 gap-1.5 rounded-full px-2.5 py-0.5 text-[11px]" onClick={() => { setSettingsCategory('general'); setPanel('settings'); }} aria-label={t('원격 PC 연결 중: {0}', desktopConn.remote_host)}><Globe size={12} aria-hidden="true" /><span className="truncate">{desktopConn.remote_host}</span></button></Tooltip>}
       {offline && <div data-engine-offline className="flex min-w-0 items-center gap-2 rounded border border-warn-line bg-warn-soft py-1 pr-1 pl-2.5 text-[12px] text-warn-ink max-tablet:ml-auto" role="status"><i aria-hidden="true" className="size-[7px] shrink-0 rounded-full bg-[#c08a3e] animate-[pad-pulse_1.5s_infinite]" /><span className="min-w-0 truncate max-tablet:hidden">{t('관리 엔진 연결이 끊겼어요. 다시 연결하는 중입니다.')}</span><button type="button" className="secondary min-h-8 shrink-0 px-2.5 py-0 text-[12px]" onClick={refresh}><RefreshCw size={14} />{t('다시 연결')}</button></div>}
       <div className={`ml-auto flex shrink-0 items-center gap-2.5 max-tablet:gap-1.5 max-[360px]:gap-1 max-[360px]:[&>button]:size-8 ${offline ? 'max-tablet:basis-full max-tablet:justify-end' : ''}`}>
         <Tooltip content={t('등록 추천')}><button className="tool-button" disabled={!connected} onClick={() => setPanel('recommend')} aria-label={t('등록 추천')}><ScanSearch size={17} /></button></Tooltip>
@@ -1083,7 +1116,7 @@ function App() {
     </Modal>
     {registrationSlot !== null && <PadForm {...{ padsets, padsetId, schedules, scenes, groups }} defaultCwd={settings?.recommend_roots?.[0] || ''} tools={settings?.tools} slot={registrationSlot} preset={preset} local={auth.local} {...{ services, api, colors, colorNames, onError }} onClose={() => { setRegistrationSlot(null); setPreset(null); }} onSaved={refresh} />}
     <Modal isOpen={!!panel} onClose={closePanel} title={panel === 'settings' ? t('환경 설정') : t('등록 추천')} size="lg" storageKey="common-settings">
-      {panel === 'settings' ? <Settings {...{ auth, settings, padsets, services, groups, scenes, schedules, initialCategory: settingsCategory, refresh, onError, onNotice }} onDirtyChange={dirty => { settingsDirty.current = dirty; }} onLogout={() => { setPanel(null); logout(); }} /> : panel === 'recommend' ? <Recommendations onError={onError} onRegister={candidate => { const slot = Array.from({ length: 16 }, (_, i) => i).find(i => !services.some(s => s.padset_id === padsetId && s.slot === i)); if (slot === undefined) { onError(t('빈 패드를 확보해 주세요.')); return; } setPanel(null); setPreset(candidate); setRegistrationSlot(slot); }} /> : null}
+      {panel === 'settings' ? <Settings {...{ auth, settings, desktopConn, onDesktopConnChange: setDesktopConn, padsets, services, groups, scenes, schedules, initialCategory: settingsCategory, refresh, onError, onNotice }} onDirtyChange={dirty => { settingsDirty.current = dirty; }} onLogout={() => { setPanel(null); logout(); }} /> : panel === 'recommend' ? <Recommendations onError={onError} onRegister={candidate => { const slot = Array.from({ length: 16 }, (_, i) => i).find(i => !services.some(s => s.padset_id === padsetId && s.slot === i)); if (slot === undefined) { onError(t('빈 패드를 확보해 주세요.')); return; } setPanel(null); setPreset(candidate); setRegistrationSlot(slot); }} /> : null}
     </Modal>
     {settings && !settings.onboarding_done && auth.local && <FolderOnboarding onDone={refresh} onError={onError} />}
     <ConfirmModal isOpen={discardSettings} title={t('저장하지 않은 변경 사항')} confirmLabel={t('버리고 닫기')} message={t('저장하지 않은 변경 사항이 있어요. 버리고 닫을까요?')} onCancel={() => setDiscardSettings(false)} onConfirm={() => { setDiscardSettings(false); settingsDirty.current = false; setPanel(null); }} />
@@ -1105,4 +1138,8 @@ async function bootstrap() {
   }
 }
 
-bootstrap().finally(() => createRoot(document.getElementById('root')).render(<App />));
+if (isDesktopOfflinePage()) {
+  createRoot(document.getElementById('root')).render(<RemoteOfflineScreen logo={<Logo />} />);
+} else {
+  bootstrap().finally(() => createRoot(document.getElementById('root')).render(<App />));
+}

@@ -295,6 +295,43 @@ class GoogleAuthTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.google.claim_pairing(code)
 
+    def test_remote_desktop_ticket_signs_in_and_isolates_from_local(self):
+        self.configure()
+        self.google.save_external_url(EXTERNAL)
+        remote = self.external()
+        # Blocked until the local PC establishes an owner.
+        self.assertEqual(remote.post('/api/auth/remote-desktop').status_code, 403)
+        self.sign_in_with_google(self.local)
+        # Local origin cannot use remote desktop ticket endpoints.
+        self.assertEqual(self.local.post('/api/auth/remote-desktop').status_code, 403)
+        # External tailnet origin allows Tauri IPC in CSP connect-src.
+        self.assertIn('http://ipc.localhost', remote.get('/api/auth').headers['content-security-policy'])
+
+        issued = remote.post('/api/auth/remote-desktop')
+        self.assertEqual(issued.status_code, 200, issued.text)
+        ticket = issued.json()
+        self.assertEqual(ticket['url'], f"{EXTERNAL}/api/auth/google/start?ticket={ticket['ticket']}")
+        # Local cannot start or claim a remote ticket.
+        self.assertEqual(self.local.get(f"/api/auth/google/start?ticket={ticket['ticket']}").status_code, 400)
+        with self.assertRaises(ValueError):
+            self.google.claim_ticket(ticket['ticket'], ticket['secret'], local=True)
+        self.assertTrue(remote.post('/api/auth/remote-desktop/claim', json={'ticket': ticket['ticket'], 'secret': ticket['secret']}).json()['pending'])
+
+        # Browser on remote PC completes Google login with the ticket.
+        browser = self.external()
+        response, _ = self.sign_in_with_google(browser, 'owner@example.com', ticket=ticket['ticket'])
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(browser.get('/api/auth').json()['authenticated'])
+
+        claimed = remote.post('/api/auth/remote-desktop/claim', json={'ticket': ticket['ticket'], 'secret': ticket['secret']})
+        self.assertEqual(claimed.status_code, 200, claimed.text)
+        self.assertFalse(claimed.json()['pending'])
+        remote.headers['X-StackPad-Session'] = claimed.json()['session']
+        self.assertTrue(remote.get('/api/auth').json()['authenticated'])
+        self.assertFalse(remote.get('/api/auth').json()['local'])
+        # Single-use ticket cannot be claimed twice.
+        self.assertEqual(remote.post('/api/auth/remote-desktop/claim', json={'ticket': ticket['ticket'], 'secret': ticket['secret']}).status_code, 409)
+
 
 class TokenVerificationTests(unittest.TestCase):
     def setUp(self):

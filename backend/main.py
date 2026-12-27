@@ -243,7 +243,8 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
                     return await resp(scope, receive, send)
 
             is_events = scope.get('path') == '/api/events'
-            connects = "'self' http://ipc.localhost" if is_local(request) else "'self'"
+            allow_ipc = is_local(request) or tailscale.same_origin(google.external_url, request.url.scheme, request.headers.get('host'))
+            connects = "'self' http://ipc.localhost" if allow_ipc else "'self'"
             policy = (f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src {connects}; "
                       "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
@@ -444,7 +445,10 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
             query = f'?ticket={ticket}' if ticket else ''
             return RedirectResponse(f'http://127.0.0.1:{request.url.port or 80}/api/auth/google/start{query}', status_code=303)
         if ticket and not is_local(request):
-            raise HTTPException(403, 'PC 앱 로그인은 이 PC에서만 진행할 수 있습니다.')
+            if not tailscale.same_origin(google.external_url, request.url.scheme, request.headers.get('host')):
+                raise HTTPException(403, '설정된 외부 주소로 접속해 주세요.')
+            if not google.owner:
+                raise HTTPException(403, 'StackPad가 실행 중인 PC에서 먼저 로그인해 주세요.')
         if not google.owner and control_token and not ticket and not has_control_token(request):
             raise HTTPException(403, '이 PC의 StackPad 앱에서 요청해 주세요.')
         try:
@@ -489,7 +493,7 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     @app.post('/api/auth/desktop', dependencies=[Depends(desktop_control)])
     def desktop_login(request: Request):
         limit(request, 'desktop', 20, 100)
-        ticket, secret = google.create_ticket()
+        ticket, secret = google.create_ticket(local=True)
         port = request.url.port or 80
         os.startfile(f'http://127.0.0.1:{port}/api/auth/google/start?ticket={ticket}')
         return {'ticket': ticket, 'secret': secret}
@@ -501,7 +505,34 @@ def create_app(data_dir, web_dir, desktop_exe=None, location_file=None, control_
     @app.post('/api/auth/desktop/claim', dependencies=[Depends(desktop_control)])
     def desktop_claim(values: DesktopClaim, request: Request):
         with auth_lock:
-            email = google.claim_ticket(values.ticket, values.secret)
+            email = google.claim_ticket(values.ticket, values.secret, local=True)
+            if email is None:
+                return {'pending': True}
+            if email not in google.accounts():
+                raise HTTPException(403, '로그인 시간이 지났습니다. 다시 로그인해 주세요.')
+            return session_response(request, email, body={'pending': False})
+
+    @app.post('/api/auth/remote-desktop')
+    def remote_desktop_login(request: Request):
+        limit(request, 'desktop', 20, 100)
+        if is_local(request) or not tailscale.same_origin(google.external_url, request.url.scheme, request.headers.get('host')):
+            raise HTTPException(403, '설정된 외부 주소로 접속해 주세요.')
+        if not google.configured:
+            raise HTTPException(409, 'Google 로그인 설정을 먼저 마쳐 주세요.')
+        if not google.owner:
+            raise HTTPException(403, 'StackPad가 실행 중인 PC에서 먼저 로그인해 주세요.')
+        ticket, secret = google.create_ticket(local=False)
+        return {'ticket': ticket, 'secret': secret, 'url': f'{google.external_url}/api/auth/google/start?ticket={ticket}'}
+
+    @app.post('/api/auth/remote-desktop/claim')
+    def remote_desktop_claim(values: DesktopClaim, request: Request):
+        limit(request, 'desktop_claim', 180, 600)
+        if is_local(request) or not tailscale.same_origin(google.external_url, request.url.scheme, request.headers.get('host')):
+            raise HTTPException(403, '설정된 외부 주소로 접속해 주세요.')
+        if not google.owner:
+            raise HTTPException(403, 'StackPad가 실행 중인 PC에서 먼저 로그인해 주세요.')
+        with auth_lock:
+            email = google.claim_ticket(values.ticket, values.secret, local=False)
             if email is None:
                 return {'pending': True}
             if email not in google.accounts():
