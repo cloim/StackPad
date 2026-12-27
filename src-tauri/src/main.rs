@@ -293,6 +293,16 @@ async fn desktop_open_remote_login(app: AppHandle, window: WebviewWindow, url: S
 }
 
 #[tauri::command]
+async fn desktop_open_url(app: AppHandle, window: WebviewWindow, url: String) -> Result<(), String> {
+    let config = app.state::<DesktopConnection>().snapshot();
+    verify_connection_caller(&window, &config)?;
+    let validated = connection::validate_browser_url(&url, config.mode == Mode::Remote)?;
+    tauri::async_runtime::spawn_blocking(move || open_in_browser_checked(&validated))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
 async fn desktop_set_remote_session(app: AppHandle, window: WebviewWindow, session: String) -> Result<(), String> {
     let state = app.state::<DesktopConnection>();
     let config = state.snapshot();
@@ -1107,6 +1117,7 @@ fn main() {
             desktop_test_remote,
             desktop_tailscale_peers,
             desktop_open_remote_login,
+            desktop_open_url,
             desktop_set_remote_session,
             desktop_set_autostart,
         ])

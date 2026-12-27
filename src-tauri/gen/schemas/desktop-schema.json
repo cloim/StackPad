@@ -189,6 +189,12 @@
           "markdownDescription": "Enables the desktop_open_remote_login command without any pre-configured scope."
         },
         {
+          "description": "Enables the desktop_open_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-open-url",
+          "markdownDescription": "Enables the desktop_open_url command without any pre-configured scope."
+        },
+        {
           "description": "Enables the desktop_request command without any pre-configured scope.",
           "type": "string",
           "const": "allow-desktop-request",
@@ -235,6 +241,12 @@
           "type": "string",
           "const": "deny-desktop-open-remote-login",
           "markdownDescription": "Denies the desktop_open_remote_login command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_open_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-open-url",
+          "markdownDescription": "Denies the desktop_open_url command without any pre-configured scope."
         },
         {
           "description": "Denies the desktop_request command without any pre-configured scope.",

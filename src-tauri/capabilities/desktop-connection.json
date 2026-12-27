@@ -17,6 +17,7 @@
     "allow-desktop-test-remote",
     "allow-desktop-tailscale-peers",
     "allow-desktop-open-remote-login",
+    "allow-desktop-open-url",
     "allow-desktop-set-remote-session",
     "allow-desktop-set-autostart"
   ]

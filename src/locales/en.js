@@ -492,4 +492,5 @@ export default {
   "이 PC의 서비스를 직접 관리할지, Tailscale로 다른 PC의 StackPad에 연결할지 선택해 주세요. 원격 PC에 연결하면 이 PC에서 Google OAuth 설정을 하지 않아도 됩니다.": "Choose whether to manage services on this PC or connect to StackPad on another PC over Tailscale. Connecting to a remote PC does not require Google OAuth setup on this PC.",
   "나중에 환경 설정에서 언제든 바꿀 수 있어요": "You can change this anytime in Settings",
   "사용 모드를 선택해 주세요.": "Choose a connection mode.",
+  "패드 설정에서 열 주소를 입력해 주세요.": "Enter the address to open in the pad settings.",
 };

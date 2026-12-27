@@ -17,7 +17,7 @@ import { Tooltip } from './components/Tooltip.jsx';
 import { DndContext, DragOverlay, KeyboardSensor, PointerSensor, useDraggable, useDroppable, useSensor, useSensors } from '@dnd-kit/core';
 import { SignIn } from './components/SignIn.jsx';
 import { ConnectionModal, ConnectionSettingsCard, FirstRunSetupScreen, RemoteOfflineScreen } from './components/ConnectionSettings.jsx';
-import { getDesktopConnection, isDesktopApp, isDesktopOfflinePage, isDesktopSetupPage, onOpenConnection, setDesktopAutostart, syncRemoteSession } from './desktop.js';
+import { getDesktopConnection, isDesktopApp, isDesktopOfflinePage, isDesktopSetupPage, onOpenConnection, openDesktopUrl, setDesktopAutostart, syncRemoteSession } from './desktop.js';
 import { appVersion, clearNativeSession, connectWidget, disconnectWidget, getAlertStatus, isNative, loadServer, nativeHeaders, onAlertPad, serverOrigin, setAlertStatus } from './native.js';
 import { PairPhone } from './components/PairPhone.jsx';
 import './theme.css';
@@ -507,8 +507,16 @@ function Deck({ services, groups, padsets, padsetId, onPadsetChange, widget, lin
   }
   async function openLink(pad, target) {
     setPadMenu(null);
-    // The desktop window cannot open browser windows, so the engine opens this PC's default browser instead.
+    // The desktop window cannot open browser windows directly: local mode asks the local engine,
+    // while remote mode opens the Tailscale/domain URL in this client PC's default browser.
     if (window.__TAURI_INTERNALS__) {
+      if (!local) {
+        const url = links[pad.id]?.domain || links[pad.id]?.[target];
+        if (!url) { onError(t('패드 설정에서 열 주소를 입력해 주세요.')); return; }
+        try { await openDesktopUrl(url); }
+        catch (error) { onError(error.message || String(error)); }
+        return;
+      }
       try { await api(`/pads/${pad.id}/open`, { method: 'POST', body: JSON.stringify({ target }) }); }
       catch (error) { onError(error.message); }
       return;

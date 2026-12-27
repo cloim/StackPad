@@ -44,6 +44,10 @@ export async function openRemoteLogin(url) {
   return invoke('desktop_open_remote_login', { url });
 }
 
+export async function openDesktopUrl(url) {
+  return invoke('desktop_open_url', { url });
+}
+
 export async function syncRemoteSession(session) {
   if (!isDesktopApp()) return;
   try {

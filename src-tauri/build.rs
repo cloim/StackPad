@@ -7,6 +7,7 @@ fn main() {
             "desktop_test_remote",
             "desktop_tailscale_peers",
             "desktop_open_remote_login",
+            "desktop_open_url",
             "desktop_set_remote_session",
             "desktop_set_autostart",
         ]));

@@ -209,6 +209,35 @@ pub fn validate_remote_login_url(raw_url: &str, configured_origin: &str) -> Resu
     Ok(target.to_string())
 }
 
+/// Validates a pad or external URL to open in the client PC's default browser.
+pub fn validate_browser_url(raw_url: &str, remote_mode: bool) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return Err(text("열 수 있는 올바른 주소가 아닙니다.", "That is not a valid URL to open."));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| text("열 수 있는 올바른 주소가 아닙니다.", "That is not a valid URL to open."))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(text("http 또는 https 주소만 열 수 있습니다.", "Only http or https URLs can be opened."));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(text("주소에 사용자 정보를 포함할 수 없습니다.", "The address cannot contain credentials."));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(text("호스트 이름을 확인해 주세요.", "Check the host name."));
+    };
+    if remote_mode {
+        let lower = host.to_ascii_lowercase();
+        if lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]" || lower == "::1" {
+            return Err(text(
+                "원격 PC 모드에서는 Tailscale 또는 도메인 주소만 열 수 있습니다.",
+                "In remote PC mode, only Tailscale or domain URLs can be opened.",
+            ));
+        }
+    }
+    Ok(parsed.to_string())
+}
+
 fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -574,6 +603,26 @@ mod tests {
             "https://hl-desktop.tailafc36b.ts.net:48731/api/auth/google/start?ticket=bad!char",
         ] {
             assert!(validate_remote_login_url(bad, origin).is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn validates_browser_urls_for_local_and_remote_modes() {
+        assert_eq!(
+            validate_browser_url("https://hl-desktop.tailafc36b.ts.net:5186/?preview=1#/rules", true).unwrap(),
+            "https://hl-desktop.tailafc36b.ts.net:5186/?preview=1#/rules"
+        );
+        assert!(validate_browser_url("https://haru.cloimism.com/", true).is_ok());
+        assert!(validate_browser_url("http://127.0.0.1:4177/", false).is_ok());
+        for bad in [
+            "",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "https://user:pass@hl-desktop.tailafc36b.ts.net:4177/",
+            "http://127.0.0.1:4177/",
+            "http://localhost:5173/",
+        ] {
+            assert!(validate_browser_url(bad, true).is_err(), "expected error for {bad}");
         }
     }
 
