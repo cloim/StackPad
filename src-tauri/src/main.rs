@@ -287,8 +287,9 @@ async fn desktop_open_remote_login(app: AppHandle, window: WebviewWindow, url: S
         return Err(text("원격 PC 모드가 아닙니다.", "Not in remote PC mode."));
     };
     let validated = connection::validate_remote_login_url(&url, remote_origin)?;
-    open_in_browser(&validated);
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || open_in_browser_checked(&validated))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -331,11 +332,35 @@ async fn desktop_set_autostart(app: AppHandle, window: WebviewWindow, enabled: b
     .map_err(|err| err.to_string())?
 }
 
-fn open_in_browser(url: &str) {
-    let _ = Command::new("explorer.exe")
-        .arg(url)
+// explorer.exe mishandles query strings like `?ticket=...` and falls back to opening Documents.
+// Start-Process delegates to ShellExecuteExW so URLs with query parameters open in the default browser.
+fn open_in_browser_checked(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("Invalid browser URL".into());
+    }
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Process -FilePath $env:SP_URL"])
+        .env("SP_URL", url)
         .creation_flags(0x08000000)
-        .spawn();
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("Could not launch browser: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            text("기본 브라우저를 열지 못했습니다.", "Could not open the default browser.")
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
+fn open_in_browser(url: &str) {
+    let url = url.to_string();
+    thread::spawn(move || {
+        let _ = open_in_browser_checked(&url);
+    });
 }
 
 fn window_title(config: &ConnectionConfig) -> String {
