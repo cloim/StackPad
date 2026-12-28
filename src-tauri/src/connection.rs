@@ -4,6 +4,8 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
+    thread,
     time::Duration,
 };
 use std::os::windows::process::CommandExt;
@@ -14,6 +16,9 @@ use crate::shared::text;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CONFIG_FILE: &str = "desktop-connection.json";
+/// HTTPS ports the engine picks for its external address; keep in step with `PREFERRED_PORTS` in backend/tailscale.py.
+const STACKPAD_PORTS: [u16; 5] = [443, 48731, 48732, 48733, 48734];
+const PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -310,6 +315,8 @@ pub struct TailscalePeer {
     pub dns_name: String,
     pub os: String,
     pub online: bool,
+    /// Address where StackPad answered.
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -336,6 +343,66 @@ fn find_tailscale_exe() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Online Windows peers, the only devices that can run a StackPad engine. `url` stays empty until StackPad answers.
+fn candidate_peers(status: &Value) -> Vec<TailscalePeer> {
+    let mut peers = Vec::new();
+    let Some(map) = status["Peer"].as_object() else {
+        return peers;
+    };
+    for peer in map.values() {
+        let os = peer["OS"].as_str().unwrap_or("");
+        let online = peer["Online"].as_bool().unwrap_or(false);
+        let dns = peer["DNSName"]
+            .as_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !online || !os.eq_ignore_ascii_case("windows") || !valid_ts_net_host(&dns) {
+            continue;
+        }
+        let name = peer["HostName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| dns.split('.').next().unwrap_or(&dns))
+            .to_string();
+        peers.push(TailscalePeer {
+            name,
+            dns_name: dns,
+            os: os.to_string(),
+            online,
+            url: String::new(),
+        });
+    }
+    peers.sort_by_key(|peer| peer.name.to_lowercase());
+    peers
+}
+
+/// Keeps the peers where StackPad itself answers; an open port alone may belong to another service.
+fn stackpad_peers(candidates: Vec<TailscalePeer>) -> Vec<TailscalePeer> {
+    let scans: Vec<_> = candidates
+        .into_iter()
+        .map(|peer| {
+            let (sender, receiver) = mpsc::channel();
+            for port in STACKPAD_PORTS {
+                let sender = sender.clone(); // Each probe thread owns its sender.
+                let address = format!("https://{}:{port}", peer.dns_name);
+                thread::spawn(move || {
+                    if let Ok(health) = probe_remote(&address, PEER_PROBE_TIMEOUT) {
+                        // The receiver is gone once another port has answered.
+                        let _ = sender.send(health.url);
+                    }
+                });
+            }
+            (peer, receiver)
+        })
+        .collect();
+    // The first answer settles a peer, so ports dropped by a firewall do not hold it until the timeout.
+    scans
+        .into_iter()
+        .filter_map(|(peer, receiver)| receiver.recv().ok().map(|url| TailscalePeer { url, ..peer }))
+        .collect()
 }
 
 pub fn list_tailscale_peers() -> TailscalePeersResult {
@@ -381,33 +448,7 @@ pub fn list_tailscale_peers() -> TailscalePeersResult {
         .as_str()
         .map(|s| s.trim_end_matches('.').to_string())
         .filter(|s| !s.is_empty());
-    let mut peers = Vec::new();
-    if let Some(map) = data["Peer"].as_object() {
-        for peer in map.values() {
-            let dns = peer["DNSName"]
-                .as_str()
-                .unwrap_or("")
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            if !valid_ts_net_host(&dns) {
-                continue;
-            }
-            let name = peer["HostName"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| dns.split('.').next().unwrap_or(&dns))
-                .to_string();
-            let os = peer["OS"].as_str().unwrap_or("").to_string();
-            let online = peer["Online"].as_bool().unwrap_or(false);
-            peers.push(TailscalePeer {
-                name,
-                dns_name: dns,
-                os,
-                online,
-            });
-        }
-    }
-    peers.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    let peers = if running { stackpad_peers(candidate_peers(&data)) } else { Vec::new() };
     TailscalePeersResult {
         installed: true,
         running,
@@ -566,6 +607,26 @@ mod tests {
             normalize_remote_url("my-pc.tail1234.ts.net").unwrap(),
             "https://my-pc.tail1234.ts.net"
         );
+    }
+
+    #[test]
+    fn probes_only_online_windows_peers() {
+        let status = serde_json::json!({ "Peer": {
+            "a": { "HostName": "Office", "DNSName": "office.tail1234.ts.net.", "OS": "windows", "Online": true },
+            "b": { "HostName": "", "DNSName": "Home.tail1234.ts.net.", "OS": "windows", "Online": true },
+            "c": { "HostName": "off", "DNSName": "off.tail1234.ts.net.", "OS": "windows", "Online": false },
+            "d": { "HostName": "phone", "DNSName": "phone.tail1234.ts.net.", "OS": "android", "Online": true },
+            "e": { "HostName": "nodns", "DNSName": "", "OS": "windows", "Online": true },
+        }});
+        let found: Vec<_> = candidate_peers(&status).into_iter().map(|peer| (peer.name, peer.dns_name)).collect();
+        assert_eq!(
+            found,
+            [
+                ("home".to_string(), "home.tail1234.ts.net".to_string()),
+                ("Office".to_string(), "office.tail1234.ts.net".to_string()),
+            ]
+        );
+        assert!(candidate_peers(&Value::Null).is_empty());
     }
 
     #[test]

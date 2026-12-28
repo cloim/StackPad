@@ -173,10 +173,10 @@ export function ConnectionSettingsCard({ connection, onError, onNotice, defaultS
           {peersState?.installed && !peersState.running && (
             <p className="optional">{t('이 PC의 Tailscale이 연결되어 있지 않습니다. Tailscale을 켠 뒤 다시 시도해 주세요.')}</p>
           )}
-          {peers.length > 0 && (
+          {(loadingPeers || peersState?.running) && (
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="optional">{t('Tailnet 기기 선택 (포트가 다르면 주소를 수정하세요)')}</span>
+                <span className="optional">{t('StackPad가 실행 중인 Tailnet 기기')}</span>
                 <button
                   type="button"
                   className="secondary min-h-7 px-2 py-0.5 text-[11px]"
@@ -187,9 +187,17 @@ export function ConnectionSettingsCard({ connection, onError, onNotice, defaultS
                   {t('새로고침')}
                 </button>
               </div>
+              {peers.length === 0 && (
+                <p className="optional" role="status">
+                  {loadingPeers
+                    ? t('StackPad가 실행 중인 기기를 찾고 있습니다.')
+                    : t('StackPad가 응답하는 기기가 없습니다. 원격 PC에서 StackPad와 Tailscale 외부 주소가 켜져 있는지 확인하거나 주소를 직접 입력해 주세요.')}
+                </p>
+              )}
               <div className="flex flex-wrap gap-1.5">
                 {peers.map(peer => {
-                  const candidate = `https://${peer.dns_name}:48731`;
+                  // In remote mode this screen comes from the remote PC, so an older desktop app may not send url.
+                  const candidate = peer.url || `https://${peer.dns_name}:48731`;
                   const isPicked = url.trim().toLowerCase().includes(peer.dns_name.toLowerCase());
                   return (
                     <button
@@ -198,7 +206,7 @@ export function ConnectionSettingsCard({ connection, onError, onNotice, defaultS
                       className={`secondary min-h-7 px-2.5 py-1 text-[11px] ${isPicked ? '!border-[#7d896f] !bg-[#d5e0ca] !text-[#3b4f32]' : ''}`}
                       disabled={busy}
                       onClick={() => { setUrl(candidate); setProbe(null); setLocalError(''); }}
-                      title={peer.dns_name}
+                      title={candidate}
                     >
                       <span
                         aria-hidden="true"
